@@ -12,15 +12,19 @@ Rust kernel + Wasm plugins (sandboxed, capability permissions,
 hot install/uninstall) + UniFFI bridge + Kotlin Compose Multiplatform.
 Targets: Android / iOS / macOS / Windows / Linux / Web (Wasm) / Docker.
 
+> Status: kernel v0.1 working (13 tests, clippy clean). Client host
+> shell is scaffolded, not yet wired to the kernel. APIs may change
+> before 1.0.
+
 ## Layout
 - `crates/pluxcore-abstractions` — contracts: manifest, capabilities,
   lifecycle, events. Plugin authors depend only on this.
 - `crates/pluxcore-kernel` — microkernel: Wasmtime sandbox, lifecycle,
   capability guard, fuel/memory limits, event bus, service registry,
   `.ppkg` package format with SHA-256 integrity.
-- `composeApp` — client host shell. Kotlin Compose Multiplatform,
-  miuix as the default renderer plugin.
-- `rust/core` — native performance core & UniFFI bridge.
+- `composeApp` — client host shell scaffold (Kotlin Compose
+  Multiplatform, miuix renderer). Not yet wired to the kernel.
+- `rust/core` — native performance core scaffold & UniFFI bridge.
 
 ## Quick start
 ```bash
@@ -39,7 +43,15 @@ Architecture: [docs/architecture.md](docs/architecture.md) ·
 4. Rust thread pool does the work; UI thread never blocks.
 5. UI state updates are incremental; lists are lazy.
 
-## Build
+## Roadmap
+- [x] Kernel: lifecycle, sandbox, capabilities, event bus, services
+- [x] `.ppkg` package format with integrity checks
+- [ ] UI declaration protocol + miuix renderer plugin
+- [ ] Client host wired to the kernel (Android / desktop / Web)
+- [ ] Plugin signing
+- [ ] Server host (Docker) + .NET embedding
+
+## Build (client shell scaffold, experimental)
 - Android: `./gradlew :composeApp:assembleRelease`
 - Desktop: `./gradlew :composeApp:run`
 - Web: `./gradlew :composeApp:wasmJsBrowserDevelopmentRun`

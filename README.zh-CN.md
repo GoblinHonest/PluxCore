@@ -8,6 +8,9 @@ PluxCore 只做核心：一个通用插件微内核。业务功能、界面渲�
 （包括 miuix）、宿主能力，全部是插件。同一份插件，客户端和
 服务端都能装、能跑、能卸。
 
+> 状态：内核 v0.1 已跑通（13 个测试、clippy 零警告）。客户端宿主壳
+> 是脚手架，尚未接入内核。1.0 前 API 可能调整。
+
 ## 为什么用 PluxCore
 
 - **连 UI 都是插件**：业务插件声明界面结构，渲染插件负责绘制。
@@ -40,8 +43,8 @@ PluxCore 只做核心：一个通用插件微内核。业务功能、界面渲�
 | --- | --- |
 | `crates/pluxcore-abstractions` | 契约层：清单、权限、生命周期、事件。插件作者只依赖它 |
 | `crates/pluxcore-kernel` | 微内核：装载、生命周期、沙箱、权限、事件总线、服务注册表 |
-| `composeApp` | 客户端宿主壳：Kotlin Compose Multiplatform + miuix 渲染插件 |
-| `rust/core` | 原生性能核心：热点逻辑、UniFFI 桥接 |
+| `composeApp` | 客户端宿主壳脚手架：Kotlin Compose Multiplatform + miuix 渲染插件（尚未接入内核） |
+| `rust/core` | 原生性能核心脚手架：热点逻辑、UniFFI 桥接 |
 
 ## 快速开始
 
@@ -66,6 +69,15 @@ cargo run --example server_host     # 服务端宿主：热装插件、调用、
   任何能编译 Wasm 的语言都能写：Rust、Go、C、.NET、JS/TS。
 - **原生插件**：编译期链接，给极致性能和硬件访问（如 miuix 渲染器）。
 - **资源插件**：主题、语言包、静态资源。
+
+## 路线图
+
+- [x] 内核：生命周期、沙箱、权限、事件总线、服务注册表
+- [x] `.ppkg` 插件包格式与完整性校验
+- [ ] 界面声明协议 + miuix 渲染插件
+- [ ] 客户端宿主接入内核（Android / 桌面 / Web）
+- [ ] 插件签名
+- [ ] 服务端宿主（Docker）+ .NET 嵌入
 
 ## 诚实边界
 
