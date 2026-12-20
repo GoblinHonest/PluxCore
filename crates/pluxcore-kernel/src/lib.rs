@@ -112,7 +112,9 @@ pub struct Kernel {
     limits: Limits,
     granted: HashSet<Capability>,
     plugins: HashMap<String, Plugin>,
-    services: HashMap<String, String>,
+    /// Service name -> active providers in enable order. The last one
+    /// is the current provider; disabling it restores the previous.
+    services: HashMap<String, Vec<String>>,
     subscribers: Vec<Subscriber>,
 }
 
@@ -253,8 +255,11 @@ impl Kernel {
                 plugin.store = Some(store);
                 plugin.instance = Some(instance);
                 plugin.state = PluginState::Active;
-                for service in &plugin.manifest.provides {
-                    self.services.insert(service.clone(), id.into());
+                for service in &plugin.manifest.provides.clone() {
+                    let providers = self.services.entry(service.clone()).or_default();
+                    if !providers.iter().any(|p| p == id) {
+                        providers.push(id.into());
+                    }
                 }
                 Ok(())
             }
@@ -290,7 +295,10 @@ impl Kernel {
         plugin.instance = None;
         plugin.store = None;
         plugin.state = PluginState::Off;
-        self.services.retain(|_, owner| owner != id);
+        for providers in self.services.values_mut() {
+            providers.retain(|owner| owner != id);
+        }
+        self.services.retain(|_, providers| !providers.is_empty());
         Ok(())
     }
 
@@ -337,10 +345,177 @@ impl Kernel {
                 }
             }
         }
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(()),
+        if let Some(e) = first_error {
+            return Err(e);
         }
+        // Anything still Off can never start: a dependency is missing
+        // or the dependency graph has a cycle. Report it instead of
+        // silently succeeding with plugins left unstarted.
+        let mut stuck: Vec<&Plugin> = self
+            .plugins
+            .values()
+            .filter(|p| p.state == PluginState::Off)
+            .collect();
+        stuck.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+        if let Some(plugin) = stuck.first() {
+            let dependency = plugin
+                .manifest
+                .requires
+                .iter()
+                .find(|r| {
+                    !self
+                        .plugins
+                        .get(*r)
+                        .is_some_and(|d| d.state == PluginState::Active)
+                })
+                .cloned()
+                .unwrap_or_default();
+            return Err(KernelError::MissingDependency {
+                id: plugin.manifest.id.clone(),
+                dependency,
+            });
+        }
+        Ok(())
+    }
+
+    /// Disable every active plugin, dependents before dependencies
+    /// (the reverse of [`Kernel::enable_all`]).
+    ///
+    /// # Errors
+    /// Only if active plugins form a dependency cycle, which enable
+    /// order makes impossible through the public API; the first
+    /// stuck plugin is reported rather than looping forever.
+    pub fn disable_all(&mut self) -> Result<(), KernelError> {
+        loop {
+            let stoppable: Vec<String> = self
+                .plugins
+                .values()
+                .filter(|p| p.state == PluginState::Active)
+                .filter(|p| {
+                    !self.plugins.values().any(|other| {
+                        other.state == PluginState::Active
+                            && other.manifest.requires.iter().any(|r| r == &p.manifest.id)
+                    })
+                })
+                .map(|p| p.manifest.id.clone())
+                .collect();
+            if stoppable.is_empty() {
+                break;
+            }
+            for id in stoppable {
+                self.disable(&id)?;
+            }
+        }
+        if let Some(plugin) = self
+            .plugins
+            .values()
+            .find(|p| p.state == PluginState::Active)
+        {
+            let dependent = self
+                .plugins
+                .values()
+                .find(|p| {
+                    p.state == PluginState::Active
+                        && p.manifest.requires.iter().any(|r| r == &plugin.manifest.id)
+                })
+                .map_or_else(String::new, |p| p.manifest.id.clone());
+            return Err(KernelError::HasDependents {
+                id: plugin.manifest.id.clone(),
+                dependent,
+            });
+        }
+        Ok(())
+    }
+
+    /// Hot-upgrade an installed plugin to a new manifest and module.
+    ///
+    /// The new module is validated and compiled before the old one is
+    /// touched, so a bad package leaves the running plugin alone. An
+    /// active plugin is stopped, swapped and restarted; if the new
+    /// version fails to start, the old version is restored and
+    /// restarted (rollback) and the error is returned. An inactive
+    /// plugin is simply replaced and left [`PluginState::Off`].
+    ///
+    /// # Errors
+    /// Unknown id, invalid manifest, ungranted capability, a module
+    /// that fails to compile, active dependents blocking the swap,
+    /// or the new version failing to enable (after rollback).
+    pub fn upgrade(&mut self, manifest: Manifest, wasm: &[u8]) -> Result<(), KernelError> {
+        manifest.validate().map_err(KernelError::InvalidManifest)?;
+        let id = manifest.id.clone();
+        let was_active = match self.plugins.get(&id) {
+            Some(plugin) => plugin.state == PluginState::Active,
+            None => return Err(KernelError::NotFound(id)),
+        };
+        for capability in &manifest.capabilities {
+            if !self.granted.contains(capability) {
+                return Err(KernelError::CapabilityDenied {
+                    id: id.clone(),
+                    capability: *capability,
+                });
+            }
+        }
+        // Compile first: nothing below may fail for a bad module.
+        let module = Module::new(&self.engine, wasm).map_err(|e| KernelError::Runtime {
+            id: id.clone(),
+            message: e.to_string(),
+        })?;
+        if was_active {
+            // Refuses while dependents are active, before any change.
+            self.disable(&id)?;
+        }
+        let plugin = self
+            .plugins
+            .get_mut(&id)
+            .ok_or_else(|| KernelError::NotFound(id.clone()))?;
+        let old_manifest = std::mem::replace(&mut plugin.manifest, manifest);
+        let old_module = std::mem::replace(&mut plugin.module, module);
+        plugin.instance = None;
+        plugin.store = None;
+        plugin.state = PluginState::Off;
+        if !was_active {
+            return Ok(());
+        }
+        match self.enable(&id) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Roll back to the previous version and restart it.
+                if let Some(plugin) = self.plugins.get_mut(&id) {
+                    plugin.manifest = old_manifest;
+                    plugin.module = old_module;
+                    plugin.instance = None;
+                    plugin.store = None;
+                    plugin.state = PluginState::Off;
+                }
+                let _ = self.enable(&id);
+                Err(e)
+            }
+        }
+    }
+
+    /// Hot-upgrade from verified `.ppkg` package bytes.
+    ///
+    /// # Errors
+    /// Malformed/tampered package, or any [`Kernel::upgrade`] error.
+    pub fn upgrade_package(&mut self, bytes: &[u8]) -> Result<String, KernelError> {
+        let package = package::unpack(bytes)?;
+        let id = package.manifest.id.clone();
+        self.upgrade(package.manifest, &package.wasm)?;
+        Ok(id)
+    }
+
+    /// Hot-upgrade from a signed `.ppkg` package, verifying the
+    /// publisher signature against trusted keys first.
+    ///
+    /// # Errors
+    /// Untrusted signer, invalid signature, or any upgrade error.
+    pub fn upgrade_signed_package(
+        &mut self,
+        signed: &[u8],
+        trusted: &[ed25519_dalek::VerifyingKey],
+    ) -> Result<String, KernelError> {
+        let package = signing::verify_package(signed, trusted)?;
+        self.upgrade_package(package)
     }
 
     /// All installed plugins with their states, sorted by id.
@@ -364,7 +539,10 @@ impl Kernel {
     /// Which active plugin provides a service, if any.
     #[must_use]
     pub fn service_provider(&self, service: &str) -> Option<&str> {
-        self.services.get(service).map(String::as_str)
+        self.services
+            .get(service)
+            .and_then(|providers| providers.last())
+            .map(String::as_str)
     }
 
     /// Call an exported `fn(i64) -> i64` on an active plugin.

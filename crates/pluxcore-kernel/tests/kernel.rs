@@ -149,3 +149,156 @@ fn enable_all_respects_dependency_order_and_disable_is_protected() {
     kernel.disable("acme.dependent").unwrap();
     kernel.disable("acme.base").unwrap();
 }
+
+const TRIPLE_WAT: &str = r#"
+(module
+  (func (export "double") (param i64) (result i64)
+    local.get 0
+    i64.const 3
+    i64.mul))
+"#;
+
+#[test]
+fn enable_all_reports_dependency_cycle_instead_of_silent_ok() {
+    let mut kernel = Kernel::new().unwrap();
+    let mut a = manifest("acme.a");
+    a.requires = vec!["acme.b".into()];
+    let mut b = manifest("acme.b");
+    b.requires = vec!["acme.a".into()];
+    kernel.install(a, GREETER_WAT.as_bytes()).unwrap();
+    kernel.install(b, GREETER_WAT.as_bytes()).unwrap();
+    assert!(matches!(
+        kernel.enable_all(),
+        Err(KernelError::MissingDependency { .. })
+    ));
+    assert_eq!(kernel.state("acme.a"), Some(PluginState::Off));
+    assert_eq!(kernel.state("acme.b"), Some(PluginState::Off));
+}
+
+#[test]
+fn enable_all_reports_missing_dependency() {
+    let mut kernel = Kernel::new().unwrap();
+    let mut m = manifest("acme.dependent");
+    m.requires = vec!["acme.absent".into()];
+    kernel.install(m, GREETER_WAT.as_bytes()).unwrap();
+    kernel
+        .install(manifest("acme.base"), GREETER_WAT.as_bytes())
+        .unwrap();
+    assert!(matches!(
+        kernel.enable_all(),
+        Err(KernelError::MissingDependency { .. })
+    ));
+    // The plugin that could start still did.
+    assert_eq!(kernel.state("acme.base"), Some(PluginState::Active));
+}
+
+#[test]
+fn disable_all_stops_dependents_first() {
+    let mut kernel = Kernel::new().unwrap();
+    let mut dependent = manifest("acme.dependent");
+    dependent.requires = vec!["acme.base".into()];
+    dependent.provides = vec!["dependent".into()];
+    kernel.install(dependent, GREETER_WAT.as_bytes()).unwrap();
+    let mut base = manifest("acme.base");
+    base.provides = vec!["base".into()];
+    kernel.install(base, GREETER_WAT.as_bytes()).unwrap();
+    kernel.enable_all().unwrap();
+    kernel.disable_all().unwrap();
+    assert_eq!(kernel.state("acme.base"), Some(PluginState::Off));
+    assert_eq!(kernel.state("acme.dependent"), Some(PluginState::Off));
+    assert_eq!(kernel.service_provider("base"), None);
+    assert_eq!(kernel.service_provider("dependent"), None);
+}
+
+#[test]
+fn service_provider_is_restored_when_top_provider_disables() {
+    let mut kernel = Kernel::new().unwrap();
+    for id in ["acme.first", "acme.second"] {
+        let mut m = manifest(id);
+        m.provides = vec!["greeter".into()];
+        kernel.install(m, GREETER_WAT.as_bytes()).unwrap();
+        kernel.enable(id).unwrap();
+    }
+    assert_eq!(kernel.service_provider("greeter"), Some("acme.second"));
+    kernel.disable("acme.second").unwrap();
+    // The still-active first provider takes over again.
+    assert_eq!(kernel.service_provider("greeter"), Some("acme.first"));
+}
+
+#[test]
+fn upgrade_hot_swaps_active_plugin() {
+    let mut kernel = Kernel::new().unwrap();
+    kernel
+        .install(manifest("acme.greeter"), GREETER_WAT.as_bytes())
+        .unwrap();
+    kernel.enable("acme.greeter").unwrap();
+    assert_eq!(kernel.call_i64("acme.greeter", "double", 21).unwrap(), 42);
+
+    let mut v2 = manifest("acme.greeter");
+    v2.version = "2.0.0".into();
+    kernel.upgrade(v2, TRIPLE_WAT.as_bytes()).unwrap();
+    assert_eq!(kernel.state("acme.greeter"), Some(PluginState::Active));
+    assert_eq!(kernel.call_i64("acme.greeter", "double", 21).unwrap(), 63);
+}
+
+#[test]
+fn upgrade_with_bad_module_keeps_old_version_running() {
+    let mut kernel = Kernel::new().unwrap();
+    kernel
+        .install(manifest("acme.greeter"), GREETER_WAT.as_bytes())
+        .unwrap();
+    kernel.enable("acme.greeter").unwrap();
+    assert!(
+        kernel
+            .upgrade(manifest("acme.greeter"), b"not wasm at all")
+            .is_err()
+    );
+    assert_eq!(kernel.state("acme.greeter"), Some(PluginState::Active));
+    assert_eq!(kernel.call_i64("acme.greeter", "double", 21).unwrap(), 42);
+}
+
+#[test]
+fn upgrade_rolls_back_when_new_version_cannot_start() {
+    let mut kernel = Kernel::new().unwrap();
+    kernel
+        .install(manifest("acme.greeter"), GREETER_WAT.as_bytes())
+        .unwrap();
+    kernel.enable("acme.greeter").unwrap();
+
+    let mut v2 = manifest("acme.greeter");
+    v2.version = "2.0.0".into();
+    v2.requires = vec!["acme.absent".into()];
+    assert!(matches!(
+        kernel.upgrade(v2, TRIPLE_WAT.as_bytes()),
+        Err(KernelError::MissingDependency { .. })
+    ));
+    // Rolled back: old version active again with old behavior.
+    assert_eq!(kernel.state("acme.greeter"), Some(PluginState::Active));
+    assert_eq!(kernel.call_i64("acme.greeter", "double", 21).unwrap(), 42);
+}
+
+#[test]
+fn upgrade_is_refused_while_dependents_are_active() {
+    let mut kernel = Kernel::new().unwrap();
+    kernel
+        .install(manifest("acme.base"), GREETER_WAT.as_bytes())
+        .unwrap();
+    let mut dependent = manifest("acme.dependent");
+    dependent.requires = vec!["acme.base".into()];
+    kernel.install(dependent, GREETER_WAT.as_bytes()).unwrap();
+    kernel.enable_all().unwrap();
+    assert!(matches!(
+        kernel.upgrade(manifest("acme.base"), TRIPLE_WAT.as_bytes()),
+        Err(KernelError::HasDependents { .. })
+    ));
+    assert_eq!(kernel.call_i64("acme.base", "double", 21).unwrap(), 42);
+}
+
+#[test]
+fn upgrade_unknown_plugin_is_not_found() {
+    let mut kernel = Kernel::new().unwrap();
+    assert!(matches!(
+        kernel.upgrade(manifest("acme.ghost"), GREETER_WAT.as_bytes()),
+        Err(KernelError::NotFound(_))
+    ));
+}

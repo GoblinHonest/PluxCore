@@ -21,7 +21,10 @@ Dependency direction is one-way: plugins → abstractions ← kernel ← host.
 2. **Lifecycle** — `Off → Pending → Active → Failed → Disposed`;
    dependencies must be active before enable; disable revokes the
    instance and every registration; one plugin's failure never
-   affects others.
+   affects others. Hot upgrade compiles the new module before
+   touching the old one and rolls back if the new version cannot
+   start; `enable_all` reports missing dependencies and cycles
+   instead of silently leaving plugins unstarted.
 3. **Sandbox** — Wasmtime with fuel (CPU) and memory limits per plugin;
    exhaustion traps the call, never the host.
 4. **Capabilities** — declared in the manifest, granted by the host;
