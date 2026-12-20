@@ -7,10 +7,10 @@ edition = "2024"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+pluxcore-kernel = { path = "../../crates/pluxcore-kernel" }
 uniffi = { version = "0.33", features = ["cli"] }
 mimalloc = { version = "0.1.52", default-features = false }
 rayon = "1.12"
-crossbeam-channel = "0.5.17"
 
 [build-dependencies]
 uniffi = { version = "0.33", features = ["build"] }

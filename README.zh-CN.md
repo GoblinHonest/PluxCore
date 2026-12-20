@@ -75,7 +75,7 @@ cargo run --example server_host     # 服务端宿主：热装插件、调用、
 - [x] 内核：生命周期、沙箱、权限、事件总线、服务注册表
 - [x] `.ppkg` 插件包格式与完整性校验
 - [x] 界面声明协议 + miuix 渲染插件（客户端壳）
-- [ ] 客户端宿主接入内核运行时（Android / 桌面 / Web）
+- [x] 内核经 UniFFI 接入原生核心（Kotlin 桥接口就绪）
 - [x] 插件签名（Ed25519，信任发布者密钥）
 - [x] 热升级带回滚；依赖排序批量启停
 - [x] 服务端宿主（HTTP + Docker）+ C FFI（.NET/Go/Swift 嵌入）
