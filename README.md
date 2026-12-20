@@ -46,8 +46,8 @@ Architecture: [docs/architecture.md](docs/architecture.md) ·
 ## Roadmap
 - [x] Kernel: lifecycle, sandbox, capabilities, event bus, services
 - [x] `.ppkg` package format with integrity checks
-- [x] UI declaration protocol (renderer trait; miuix renderer next)
-- [ ] Client host wired to the kernel (Android / desktop / Web)
+- [x] UI declaration protocol + miuix renderer plugin (client shell)
+- [ ] Client host wired to the kernel runtime (Android / desktop / Web)
 - [x] Plugin signing (Ed25519, trusted publisher keys)
 - [x] Hot upgrade with rollback; dependency-ordered enable/disable-all
 - [x] Server host (HTTP + Docker) + C FFI for .NET/Go/Swift embedding
