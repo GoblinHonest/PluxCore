@@ -1,10 +1,10 @@
-package com.miucore.app
+package com.pluxcore.app
 
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 
 fun main() = application {
-    Window(onCloseRequest = ::exitApplication, title = "MiuCore") {
+    Window(onCloseRequest = ::exitApplication, title = "PluxCore") {
         App()
     }
 }

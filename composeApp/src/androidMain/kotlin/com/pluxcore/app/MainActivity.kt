@@ -1,4 +1,4 @@
-package com.miucore.app
+package com.pluxcore.app
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity

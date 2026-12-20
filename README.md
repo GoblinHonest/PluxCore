@@ -1,4 +1,4 @@
-# MiuCore (placeholder name)
+# PluxCore (placeholder name)
 
 Rust core + UniFFI bridge + Kotlin Compose Multiplatform + miuix UI.
 Targets: Android / iOS / macOS / Windows / Linux / Web (Wasm).

@@ -1,4 +1,4 @@
-//! MiuCore core: all business logic and hot paths live here.
+//! PluxCore core: all business logic and hot paths live here.
 //! UI (Kotlin + miuix) calls in through UniFFI with coarse-grained,
 //! batched interfaces; results stream back over channels.
 

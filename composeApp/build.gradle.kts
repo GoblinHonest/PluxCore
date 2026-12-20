@@ -44,10 +44,10 @@ kotlin {
 }
 
 android {
-    namespace = "com.miucore.app"
+    namespace = "com.pluxcore.app"
     compileSdk = libs.versions.compileSdk.get().toInt()
     defaultConfig {
-        applicationId = "com.miucore.app"
+        applicationId = "com.pluxcore.app"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
         versionCode = 1
@@ -67,14 +67,14 @@ android {
 
 compose.desktop {
     application {
-        mainClass = "com.miucore.app.MainKt"
+        mainClass = "com.pluxcore.app.MainKt"
         nativeDistributions {
             targetFormats(
                 org.jetbrains.compose.desktop.application.dsl.TargetFormat.Dmg,
                 org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi,
                 org.jetbrains.compose.desktop.application.dsl.TargetFormat.Deb
             )
-            packageName = "MiuCore"
+            packageName = "PluxCore"
             packageVersion = "0.1.0"
         }
     }

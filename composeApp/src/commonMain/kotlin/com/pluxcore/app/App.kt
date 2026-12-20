@@ -1,4 +1,4 @@
-package com.miucore.app
+package com.pluxcore.app
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
@@ -15,7 +15,7 @@ fun App() {
     val controller = remember { ThemeController(ColorSchemeMode.System) }
     MiuixTheme(controller = controller) {
         Scaffold(
-            topBar = { TopAppBar(title = "MiuCore") }
+            topBar = { TopAppBar(title = "PluxCore") }
         ) { padding ->
             Text(
                 text = "Rust core + miuix UI, all platforms.",

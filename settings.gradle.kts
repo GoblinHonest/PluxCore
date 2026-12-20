@@ -11,5 +11,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "MiuCore"
+rootProject.name = "PluxCore"
 include(":composeApp")
