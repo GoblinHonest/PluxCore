@@ -28,7 +28,24 @@ Dependency direction is one-way: plugins → abstractions ← kernel ← host.
 3. **Sandbox** — Wasmtime with fuel (CPU) and memory limits per plugin;
    exhaustion traps the call, never the host.
 4. **Capabilities** — declared in the manifest, granted by the host;
-   undeclared or ungranted means denied.
+   undeclared or ungranted means denied. Enforcement is at link time:
+   the kernel defines host functions in the `pluxcore` import module
+   only for capabilities the plugin both declared and was granted,
+   and enable pre-checks the module's imports so an undeclared (or
+   unknown) `pluxcore.*` import fails with a typed error and marks
+   the plugin `Failed`, isolated from other plugins.
+
+   | Import | Signature | Capability | Semantics |
+   | --- | --- | --- | --- |
+   | `pluxcore.clock` | `() -> i64` | `clock` | Wall-clock milliseconds since the Unix epoch (UTC), saturating at the `i64` bounds |
+   | `pluxcore.random` | `() -> i64` | `random` | 64 bits from the host OS entropy source (`getrandom`; std has no entropy API), reinterpreted as signed; entropy failure traps the call, not the host |
+
+   The instance and store live for the plugin's whole active life
+   (calls reuse them), so linked host functions stay callable.
+   `network`, `storage` and `notify` have **no host functions yet**:
+   declaring and being granted them passes install checks, but
+   there is nothing to import, and importing e.g.
+   `pluxcore.network` fails enable.
 5. **Communication** — plugins never talk directly; event bus for
    broadcast, service registry for provided capabilities.
 

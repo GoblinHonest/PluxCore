@@ -12,7 +12,7 @@ Rust kernel + Wasm plugins (sandboxed, capability permissions,
 hot install/uninstall) + UniFFI bridge + Kotlin Compose Multiplatform.
 Targets: Android / iOS / macOS / Windows / Linux / Web (Wasm) / Docker.
 
-> Status: kernel v0.1 working (28 tests, clippy clean). Client host
+> Status: kernel v0.1 working (32 tests, clippy clean). Client host
 > shell is scaffolded, not yet wired to the kernel. APIs may change
 > before 1.0.
 
@@ -36,6 +36,22 @@ cargo run --example server_host  # hot-install a plugin, call it, hot-uninstall
 Architecture: [docs/architecture.md](docs/architecture.md) ·
 [中文架构说明](docs/architecture.zh-CN.md)
 
+## Host functions (capability-gated)
+
+Plugins import host functions from the `pluxcore` module. The kernel
+links each one only when the manifest declares the matching capability
+**and** the host granted it; importing one undeclared fails enable
+(plugin marked `Failed`, others unaffected).
+
+| Import | Signature | Capability | Semantics |
+| --- | --- | --- | --- |
+| `pluxcore.clock` | `() -> i64` | `clock` | Wall-clock milliseconds since the Unix epoch (UTC) |
+| `pluxcore.random` | `() -> i64` | `random` | 64 bits from the host OS entropy source, as a signed integer (full `i64` range) |
+
+Honest boundary: `network`, `storage` and `notify` are declared/granted
+capabilities only — no host functions exist for them yet, and importing
+e.g. `pluxcore.network` fails enable.
+
 ## Performance rules
 1. Coarse-grained bridge APIs: one call = one whole job, batched data.
 2. No chatty per-item FFI calls in loops.
@@ -51,6 +67,8 @@ Architecture: [docs/architecture.md](docs/architecture.md) ·
 - [x] Plugin signing (Ed25519, trusted publisher keys)
 - [x] Hot upgrade with rollback; dependency-ordered enable/disable-all
 - [x] Server host (HTTP + Docker) + C FFI for .NET/Go/Swift embedding
+- [x] Host functions: capability-gated `pluxcore.clock` / `pluxcore.random`
+- [ ] Host functions for `network` / `storage` / `notify` (not implemented yet)
 
 ## Build (client shell scaffold, experimental)
 - Android: `./gradlew :composeApp:assembleRelease`

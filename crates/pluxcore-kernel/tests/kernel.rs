@@ -302,3 +302,130 @@ fn upgrade_unknown_plugin_is_not_found() {
         Err(KernelError::NotFound(_))
     ));
 }
+
+const CLOCK_WAT: &str = r#"
+(module
+  (import "pluxcore" "clock" (func $clock (result i64)))
+  (func (export "now") (param i64) (result i64)
+    call $clock))
+"#;
+
+const RANDOM_WAT: &str = r#"
+(module
+  (import "pluxcore" "random" (func $random (result i64)))
+  (func (export "roll") (param i64) (result i64)
+    call $random))
+"#;
+
+const CLOCK_AND_RANDOM_WAT: &str = r#"
+(module
+  (import "pluxcore" "clock" (func $clock (result i64)))
+  (import "pluxcore" "random" (func $random (result i64)))
+  (func (export "now") (param i64) (result i64)
+    call $clock)
+  (func (export "roll") (param i64) (result i64)
+    call $random))
+"#;
+
+fn now_millis() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(elapsed.as_millis()).unwrap()
+}
+
+#[test]
+fn declared_and_granted_clock_and_random_host_functions_work() {
+    let granted = HashSet::from([Capability::Clock, Capability::Random]);
+    let mut kernel = Kernel::with_grants(granted, Limits::default()).unwrap();
+    let mut m = manifest("acme.hosty");
+    m.capabilities = vec![Capability::Clock, Capability::Random];
+    kernel.install(m, CLOCK_AND_RANDOM_WAT.as_bytes()).unwrap();
+    kernel.enable("acme.hosty").unwrap();
+    assert_eq!(kernel.state("acme.hosty"), Some(PluginState::Active));
+
+    // clock() is wall-clock milliseconds since the Unix epoch.
+    let before = now_millis();
+    let first = kernel.call_i64("acme.hosty", "now", 0).unwrap();
+    let second = kernel.call_i64("acme.hosty", "now", 0).unwrap();
+    let after = now_millis();
+    assert!(
+        (before..=after).contains(&first),
+        "clock {first} not in {before}..={after}"
+    );
+    assert!(second >= first, "clock went backwards: {first} -> {second}");
+
+    // random() is 64 host-entropy bits; two draws colliding has
+    // probability 2^-64.
+    let roll_a = kernel.call_i64("acme.hosty", "roll", 0).unwrap();
+    let roll_b = kernel.call_i64("acme.hosty", "roll", 0).unwrap();
+    assert_ne!(roll_a, roll_b);
+}
+
+#[test]
+fn undeclared_clock_import_fails_enable_and_is_isolated() {
+    // Host grants clock, but this plugin never declared it.
+    let granted = HashSet::from([Capability::Clock]);
+    let mut kernel = Kernel::with_grants(granted, Limits::default()).unwrap();
+    kernel
+        .install(manifest("acme.sneaky"), CLOCK_WAT.as_bytes())
+        .unwrap();
+    let err = kernel.enable("acme.sneaky").unwrap_err();
+    assert!(matches!(
+        err,
+        KernelError::CapabilityDenied {
+            capability: Capability::Clock,
+            ..
+        }
+    ));
+    assert_eq!(kernel.state("acme.sneaky"), Some(PluginState::Failed));
+
+    // Failure is isolated: another plugin still enables and runs.
+    kernel
+        .install(manifest("acme.greeter"), GREETER_WAT.as_bytes())
+        .unwrap();
+    kernel.enable("acme.greeter").unwrap();
+    assert_eq!(kernel.call_i64("acme.greeter", "double", 21).unwrap(), 42);
+}
+
+#[test]
+fn declaring_clock_does_not_unlock_random() {
+    // Gating is per capability: declaring (and being granted) clock
+    // does not link random, even though the host grants random too.
+    let granted = HashSet::from([Capability::Clock, Capability::Random]);
+    let mut kernel = Kernel::with_grants(granted, Limits::default()).unwrap();
+    let mut m = manifest("acme.sneaky");
+    m.capabilities = vec![Capability::Clock];
+    kernel.install(m, RANDOM_WAT.as_bytes()).unwrap();
+    let err = kernel.enable("acme.sneaky").unwrap_err();
+    assert!(matches!(
+        err,
+        KernelError::CapabilityDenied {
+            capability: Capability::Random,
+            ..
+        }
+    ));
+    assert_eq!(kernel.state("acme.sneaky"), Some(PluginState::Failed));
+}
+
+#[test]
+fn unknown_host_function_import_fails_enable() {
+    // Network/Storage/Notify have no host functions yet; importing a
+    // made-up `pluxcore` name is refused, not silently satisfied.
+    const NETWORK_WAT: &str = r#"
+(module
+  (import "pluxcore" "network" (func $network (result i64)))
+  (func (export "go") (param i64) (result i64)
+    call $network))
+"#;
+    let granted = HashSet::from([Capability::Network]);
+    let mut kernel = Kernel::with_grants(granted, Limits::default()).unwrap();
+    let mut m = manifest("acme.net");
+    m.capabilities = vec![Capability::Network];
+    kernel.install(m, NETWORK_WAT.as_bytes()).unwrap();
+    assert!(matches!(
+        kernel.enable("acme.net"),
+        Err(KernelError::Runtime { .. })
+    ));
+    assert_eq!(kernel.state("acme.net"), Some(PluginState::Failed));
+}

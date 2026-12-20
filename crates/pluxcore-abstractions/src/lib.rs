@@ -13,6 +13,25 @@ use serde::{Deserialize, Serialize};
 /// Current manifest schema version understood by the kernel.
 pub const MANIFEST_SCHEMA: u32 = 1;
 
+/// Wasm import module name for kernel host functions.
+///
+/// A plugin imports host functions as `(import "pluxcore" "clock" ...)`.
+/// The kernel links a host function only when the manifest declares the
+/// matching [`Capability`] and the host granted it; importing one
+/// without declaring it makes enable fail.
+pub const HOST_MODULE: &str = "pluxcore";
+
+/// Host function name for [`Capability::Clock`]:
+/// `clock() -> i64`, milliseconds since the Unix epoch (UTC).
+pub const HOST_CLOCK: &str = "clock";
+
+/// Host function name for [`Capability::Random`]:
+/// `random() -> i64`, 64 bits from the host operating system's
+/// entropy source, reinterpreted as a signed integer (full `i64`
+/// range, negative values included; mask or take a remainder for a
+/// bounded range).
+pub const HOST_RANDOM: &str = "random";
+
 /// A plugin manifest: identity, dependencies and capability requests.
 ///
 /// Capabilities are *requested* here and *granted* by the host. A plugin
@@ -47,14 +66,23 @@ pub struct Manifest {
 #[serde(rename_all = "kebab-case")]
 pub enum Capability {
     /// Outbound network access through the host.
+    /// No host function is implemented for this yet: declaring and
+    /// being granted it passes install checks, but there is nothing
+    /// for a plugin to import or call.
     Network,
     /// Private sandboxed key-value storage.
+    /// No host function is implemented for this yet (see
+    /// [`Capability::Network`]).
     Storage,
     /// Post user-visible notifications.
+    /// No host function is implemented for this yet (see
+    /// [`Capability::Network`]).
     Notify,
-    /// Read the wall clock (otherwise time is virtualized).
+    /// Read the wall clock via the [`HOST_CLOCK`] host function:
+    /// `clock() -> i64`, milliseconds since the Unix epoch.
     Clock,
-    /// Access randomness.
+    /// Access host randomness via the [`HOST_RANDOM`] host function:
+    /// `random() -> i64`, 64 bits from the host OS entropy source.
     Random,
 }
 

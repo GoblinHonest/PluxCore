@@ -12,6 +12,9 @@ thiserror = "2"
 serde_json = "1"
 sha2 = "0.11"
 ed25519-dalek = "3"
+# Host OS entropy for the `random` host function. std has no entropy
+# API; getrandom is tiny and already in the tree via ed25519-dalek.
+getrandom = "0.4"
 
 [lints.clippy]
 all = "deny"

@@ -6,6 +6,14 @@
 //! plugins and hosts.
 //!
 //! Everything is a plugin, including the UI, everywhere.
+//!
+//! Host functions: a plugin may import from the `pluxcore` module —
+//! `clock() -> i64` (milliseconds since the Unix epoch, needs
+//! [`Capability::Clock`]) and `random() -> i64` (64 bits from the
+//! host OS entropy source, needs [`Capability::Random`]). The kernel
+//! links each one only when the manifest declares the capability and
+//! the host granted it; importing one undeclared makes enable fail.
+//! `Network`, `Storage` and `Notify` have no host functions yet.
 
 #![forbid(unsafe_code)]
 
@@ -13,8 +21,11 @@ pub mod package;
 pub mod signing;
 
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use pluxcore_abstractions::{Capability, Event, Manifest, PluginState};
+use pluxcore_abstractions::{
+    Capability, Event, HOST_CLOCK, HOST_MODULE, HOST_RANDOM, Manifest, PluginState,
+};
 use wasmtime::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 /// Errors the kernel can return. Plugin failures are isolated: a failing
@@ -46,7 +57,8 @@ pub enum KernelError {
         /// Missing dependency id.
         dependency: String,
     },
-    /// The plugin requested a capability the host did not grant.
+    /// The plugin requested a capability the host did not grant, or
+    /// imported a host function whose capability it did not declare.
     #[error("plugin {id} requested ungranted capability {capability:?}")]
     CapabilityDenied {
         /// Plugin id.
@@ -94,6 +106,64 @@ impl Default for Limits {
             memory_bytes: 64 * 1024 * 1024,
         }
     }
+}
+
+/// Which capability a `pluxcore` host function needs, if it exists.
+/// `Network`, `Storage` and `Notify` deliberately map to nothing:
+/// they have no host functions yet.
+fn host_capability(name: &str) -> Option<Capability> {
+    match name {
+        HOST_CLOCK => Some(Capability::Clock),
+        HOST_RANDOM => Some(Capability::Random),
+        _ => None,
+    }
+}
+
+/// `pluxcore.clock() -> i64`: wall-clock milliseconds since the Unix
+/// epoch (UTC), negative before it, saturating at the `i64` bounds.
+fn clock_millis() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
+        Err(error) => {
+            i64::try_from(error.duration().as_millis()).map_or(i64::MIN, |millis| -millis)
+        }
+    }
+}
+
+/// `pluxcore.random() -> i64`: 64 bits from the host operating
+/// system's entropy source, reinterpreted as a signed integer.
+///
+/// # Errors
+/// Traps the calling plugin function if the OS entropy source fails;
+/// the host and other plugins are unaffected.
+fn random_i64() -> wasmtime::Result<i64> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| wasmtime::format_err!("host entropy unavailable: {e}"))?;
+    Ok(i64::from_le_bytes(bytes))
+}
+
+/// Link exactly the host functions this plugin both declared in its
+/// manifest and was granted by the host — nothing else enters the
+/// sandbox. Each known capability is considered once, so duplicate
+/// declarations cannot double-define a function.
+///
+/// # Errors
+/// Returns an error if Wasmtime refuses a definition.
+fn link_host_functions(
+    linker: &mut Linker<StoreLimits>,
+    declared: &[Capability],
+    granted: &HashSet<Capability>,
+) -> wasmtime::Result<()> {
+    let allowed =
+        |capability: Capability| declared.contains(&capability) && granted.contains(&capability);
+    if allowed(Capability::Clock) {
+        linker.func_wrap(HOST_MODULE, HOST_CLOCK, clock_millis)?;
+    }
+    if allowed(Capability::Random) {
+        linker.func_wrap(HOST_MODULE, HOST_RANDOM, random_i64)?;
+    }
+    Ok(())
 }
 
 type Subscriber = (String, Box<dyn FnMut(&Event) + Send>);
@@ -210,11 +280,20 @@ impl Kernel {
     }
 
     /// Enable an installed plugin: dependencies must already be active,
-    /// then the module is instantiated inside its sandbox.
+    /// then the module is instantiated inside its sandbox. Host
+    /// functions (`pluxcore.clock`, `pluxcore.random`) are linked only
+    /// for capabilities the manifest declares and the host granted;
+    /// importing one undeclared — or any unknown `pluxcore` name —
+    /// fails enable and marks the plugin [`PluginState::Failed`],
+    /// leaving other plugins unaffected. The instance and store are
+    /// kept for the plugin's whole active life, so host functions
+    /// stay callable through [`Kernel::call_i64`].
     ///
     /// # Errors
-    /// Unknown id, wrong state, inactive dependency, or instantiation
-    /// failure (the plugin is marked [`PluginState::Failed`]).
+    /// Unknown id, wrong state, inactive dependency,
+    /// [`KernelError::CapabilityDenied`] for an undeclared host
+    /// function import, or instantiation failure (the plugin is
+    /// marked [`PluginState::Failed`]).
     pub fn enable(&mut self, id: &str) -> Result<(), KernelError> {
         let plugin = self
             .plugins
@@ -238,13 +317,59 @@ impl Kernel {
                 });
             }
         }
+        // Host-function imports are checked against the manifest
+        // before anything is linked, so an undeclared import is a
+        // typed capability denial rather than an opaque link error.
+        // (Declared-but-ungranted cannot reach here — install and
+        // upgrade already reject it — but the granted set is checked
+        // again so enable never links on declaration alone.)
+        let declared = plugin.manifest.capabilities.clone();
+        let mut denial = None;
+        for import in plugin.module.imports() {
+            if import.module() != HOST_MODULE {
+                continue;
+            }
+            match host_capability(import.name()) {
+                Some(capability)
+                    if declared.contains(&capability) && self.granted.contains(&capability) => {}
+                Some(capability) => {
+                    denial = Some(KernelError::CapabilityDenied {
+                        id: id.into(),
+                        capability,
+                    });
+                    break;
+                }
+                None => {
+                    denial = Some(KernelError::Runtime {
+                        id: id.into(),
+                        message: format!("unknown host function {HOST_MODULE}.{}", import.name()),
+                    });
+                    break;
+                }
+            }
+        }
+        if let Some(error) = denial {
+            if let Some(plugin) = self.plugins.get_mut(id) {
+                plugin.state = PluginState::Failed;
+            }
+            return Err(error);
+        }
         let limits = StoreLimitsBuilder::new()
             .memory_size(self.limits.memory_bytes)
             .build();
         let mut store = Store::new(&self.engine, limits);
         store.limiter(|l| l);
         let _ = store.set_fuel(self.limits.fuel_per_call);
-        let linker = Linker::new(&self.engine);
+        let mut linker = Linker::new(&self.engine);
+        if let Err(e) = link_host_functions(&mut linker, &declared, &self.granted) {
+            if let Some(plugin) = self.plugins.get_mut(id) {
+                plugin.state = PluginState::Failed;
+            }
+            return Err(KernelError::Runtime {
+                id: id.into(),
+                message: e.to_string(),
+            });
+        }
         let plugin = self
             .plugins
             .get_mut(id)
