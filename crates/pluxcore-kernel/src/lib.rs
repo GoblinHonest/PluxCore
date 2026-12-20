@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod package;
+
 use std::collections::{HashMap, HashSet};
 
 use pluxcore_abstractions::{Capability, Event, Manifest, PluginState};
@@ -50,6 +52,12 @@ pub enum KernelError {
         id: String,
         /// Denied capability.
         capability: Capability,
+    },
+    /// The plugin package is malformed or failed integrity checks.
+    #[error("invalid plugin package: {message}")]
+    Package {
+        /// What is wrong with the package.
+        message: String,
     },
     /// The Wasm module failed to compile, instantiate or run.
     #[error("plugin {id} runtime error: {message}")]
@@ -163,6 +171,17 @@ impl Kernel {
             },
         );
         Ok(())
+    }
+
+    /// Install a plugin from verified `.ppkg` package bytes.
+    ///
+    /// # Errors
+    /// Malformed/tampered package, or any [`Kernel::install`] error.
+    pub fn install_package(&mut self, bytes: &[u8]) -> Result<String, KernelError> {
+        let package = package::unpack(bytes)?;
+        let id = package.manifest.id.clone();
+        self.install(package.manifest, &package.wasm)?;
+        Ok(id)
     }
 
     /// Enable an installed plugin: dependencies must already be active,
