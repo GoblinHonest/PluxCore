@@ -12,7 +12,7 @@ Rust kernel + Wasm plugins (sandboxed, capability permissions,
 hot install/uninstall) + UniFFI bridge + Kotlin Compose Multiplatform.
 Targets: Android / iOS / macOS / Windows / Linux / Web (Wasm) / Docker.
 
-> Status: kernel v0.1 working (13 tests, clippy clean). Client host
+> Status: kernel v0.1 working (18 tests, clippy clean). Client host
 > shell is scaffolded, not yet wired to the kernel. APIs may change
 > before 1.0.
 
@@ -46,9 +46,9 @@ Architecture: [docs/architecture.md](docs/architecture.md) ·
 ## Roadmap
 - [x] Kernel: lifecycle, sandbox, capabilities, event bus, services
 - [x] `.ppkg` package format with integrity checks
-- [ ] UI declaration protocol + miuix renderer plugin
+- [x] UI declaration protocol (renderer trait; miuix renderer next)
 - [ ] Client host wired to the kernel (Android / desktop / Web)
-- [ ] Plugin signing
+- [x] Plugin signing (Ed25519, trusted publisher keys)
 - [ ] Server host (Docker) + .NET embedding
 
 ## Build (client shell scaffold, experimental)

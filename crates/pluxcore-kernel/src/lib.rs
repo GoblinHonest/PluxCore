@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod package;
+pub mod signing;
 
 use std::collections::{HashMap, HashSet};
 
@@ -52,6 +53,14 @@ pub enum KernelError {
         id: String,
         /// Denied capability.
         capability: Capability,
+    },
+    /// Another active plugin depends on this one.
+    #[error("plugin {id} cannot stop: {dependent} depends on it")]
+    HasDependents {
+        /// Plugin id.
+        id: String,
+        /// Active dependent plugin id.
+        dependent: String,
     },
     /// The plugin package is malformed or failed integrity checks.
     #[error("invalid plugin package: {message}")]
@@ -184,6 +193,20 @@ impl Kernel {
         Ok(id)
     }
 
+    /// Install a signed `.ppkg` package, verifying the publisher
+    /// signature against trusted keys first.
+    ///
+    /// # Errors
+    /// Untrusted signer, invalid signature, or any install error.
+    pub fn install_signed_package(
+        &mut self,
+        signed: &[u8],
+        trusted: &[ed25519_dalek::VerifyingKey],
+    ) -> Result<String, KernelError> {
+        let package = signing::verify_package(signed, trusted)?;
+        self.install_package(package)
+    }
+
     /// Enable an installed plugin: dependencies must already be active,
     /// then the module is instantiated inside its sandbox.
     ///
@@ -251,6 +274,15 @@ impl Kernel {
     /// # Errors
     /// Unknown id.
     pub fn disable(&mut self, id: &str) -> Result<(), KernelError> {
+        let dependent = self.plugins.values().find(|p| {
+            p.state == PluginState::Active && p.manifest.requires.iter().any(|r| r == id)
+        });
+        if let Some(dependent) = dependent {
+            return Err(KernelError::HasDependents {
+                id: id.into(),
+                dependent: dependent.manifest.id.clone(),
+            });
+        }
         let plugin = self
             .plugins
             .get_mut(id)
@@ -270,6 +302,57 @@ impl Kernel {
         self.disable(id)?;
         self.plugins.remove(id);
         Ok(())
+    }
+
+    /// Enable every installed plugin in dependency order.
+    /// Plugins whose dependencies fail stay `Off`; the first error
+    /// is returned after attempting all that can start.
+    ///
+    /// # Errors
+    /// The first enable error encountered, if any.
+    pub fn enable_all(&mut self) -> Result<(), KernelError> {
+        let mut first_error = None;
+        loop {
+            let ready: Vec<String> = self
+                .plugins
+                .values()
+                .filter(|p| p.state == PluginState::Off)
+                .filter(|p| {
+                    p.manifest.requires.iter().all(|r| {
+                        self.plugins
+                            .get(r)
+                            .is_some_and(|d| d.state == PluginState::Active)
+                    })
+                })
+                .map(|p| p.manifest.id.clone())
+                .collect();
+            if ready.is_empty() {
+                break;
+            }
+            for id in ready {
+                if let Err(e) = self.enable(&id)
+                    && first_error.is_none()
+                {
+                    first_error = Some(e);
+                }
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// All installed plugins with their states, sorted by id.
+    #[must_use]
+    pub fn list(&self) -> Vec<(&str, PluginState)> {
+        let mut out: Vec<(&str, PluginState)> = self
+            .plugins
+            .values()
+            .map(|p| (p.manifest.id.as_str(), p.state))
+            .collect();
+        out.sort_by_key(|(id, _)| *id);
+        out
     }
 
     /// Current state of a plugin, if installed.

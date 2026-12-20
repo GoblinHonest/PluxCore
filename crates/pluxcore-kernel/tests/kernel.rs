@@ -120,3 +120,32 @@ fn event_bus_delivers_to_subscribers() {
     });
     assert_eq!(*seen.lock().unwrap(), vec!["{\"id\":1}".to_string()]);
 }
+
+#[test]
+fn enable_all_respects_dependency_order_and_disable_is_protected() {
+    let mut kernel = Kernel::new().unwrap();
+    let mut dependent = manifest("acme.dependent");
+    dependent.requires = vec!["acme.base".into()];
+    // Install dependent first: order of installation must not matter.
+    kernel.install(dependent, GREETER_WAT.as_bytes()).unwrap();
+    kernel
+        .install(manifest("acme.base"), GREETER_WAT.as_bytes())
+        .unwrap();
+    kernel.enable_all().unwrap();
+    assert_eq!(kernel.state("acme.base"), Some(PluginState::Active));
+    assert_eq!(kernel.state("acme.dependent"), Some(PluginState::Active));
+    assert_eq!(
+        kernel.list(),
+        vec![
+            ("acme.base", PluginState::Active),
+            ("acme.dependent", PluginState::Active),
+        ]
+    );
+    // Base cannot stop while dependent is active.
+    assert!(matches!(
+        kernel.disable("acme.base"),
+        Err(KernelError::HasDependents { .. })
+    ));
+    kernel.disable("acme.dependent").unwrap();
+    kernel.disable("acme.base").unwrap();
+}

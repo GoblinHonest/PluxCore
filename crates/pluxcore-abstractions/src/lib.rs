@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ui;
+
 use serde::{Deserialize, Serialize};
 
 /// Current manifest schema version understood by the kernel.
