@@ -1,7 +1,14 @@
-# PluxCore (placeholder name)
+# PluxCore
 
-Rust core + UniFFI bridge + Kotlin Compose Multiplatform + miuix UI.
-Targets: Android / iOS / macOS / Windows / Linux / Web (Wasm).
+**Everything is a plugin, including the UI, everywhere.**
+
+PluxCore is only the core: a general-purpose plugin microkernel.
+Business features, UI renderers (miuix included) and host capabilities
+are all plugins. The same plugin runs on client and server.
+
+Rust kernel + Wasm plugins (sandboxed, capability permissions,
+hot install/uninstall) + UniFFI bridge + Kotlin Compose Multiplatform.
+Targets: Android / iOS / macOS / Windows / Linux / Web (Wasm) / Docker.
 
 ## Layout
 - `rust/core` — business logic & hot paths. Release profile is maxed
