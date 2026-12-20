@@ -1,0 +1,15 @@
+[package]
+name = "pluxcore-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "PluxCore microkernel: Wasm plugin loading, lifecycle, sandbox, capabilities, event bus. Core only — no business, no UI, no network."
+
+[dependencies]
+pluxcore-abstractions = { path = "../pluxcore-abstractions" }
+wasmtime = "51"
+thiserror = "2"
+
+[lints.clippy]
+all = "deny"
+pedantic = "warn"

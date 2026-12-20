@@ -5,3 +5,6 @@ rust/core/target/
 local.properties
 *.iml
 .idea/
+crates/target/
+crates/Cargo.lock
+**/target/

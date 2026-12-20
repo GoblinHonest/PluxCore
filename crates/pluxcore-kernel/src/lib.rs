@@ -1,0 +1,318 @@
+//! `PluxCore` microkernel.
+//!
+//! The kernel does exactly five things: load plugins, manage their
+//! lifecycle, run them in a Wasm sandbox, guard capabilities, and route
+//! plugin communication. No business, no UI, no network — those are
+//! plugins and hosts.
+//!
+//! Everything is a plugin, including the UI, everywhere.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet};
+
+use pluxcore_abstractions::{Capability, Event, Manifest, PluginState};
+use wasmtime::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+
+/// Errors the kernel can return. Plugin failures are isolated: a failing
+/// plugin becomes [`PluginState::Failed`] and never takes the host down.
+#[derive(Debug, thiserror::Error)]
+pub enum KernelError {
+    /// Manifest failed validation.
+    #[error("invalid manifest: {0}")]
+    InvalidManifest(String),
+    /// A plugin with this id is already installed.
+    #[error("plugin already installed: {0}")]
+    AlreadyInstalled(String),
+    /// No plugin with this id.
+    #[error("plugin not found: {0}")]
+    NotFound(String),
+    /// Plugin is not in a state that allows the operation.
+    #[error("plugin {id} is {state:?}, operation not allowed")]
+    BadState {
+        /// Plugin id.
+        id: String,
+        /// Current state.
+        state: PluginState,
+    },
+    /// A required dependency is missing or not active.
+    #[error("plugin {id} requires {dependency}, which is not active")]
+    MissingDependency {
+        /// Plugin id.
+        id: String,
+        /// Missing dependency id.
+        dependency: String,
+    },
+    /// The plugin requested a capability the host did not grant.
+    #[error("plugin {id} requested ungranted capability {capability:?}")]
+    CapabilityDenied {
+        /// Plugin id.
+        id: String,
+        /// Denied capability.
+        capability: Capability,
+    },
+    /// The Wasm module failed to compile, instantiate or run.
+    #[error("plugin {id} runtime error: {message}")]
+    Runtime {
+        /// Plugin id.
+        id: String,
+        /// Underlying runtime message.
+        message: String,
+    },
+}
+
+/// Resource limits applied to every plugin instance.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// CPU fuel per call; exhaustion traps the call, not the host.
+    pub fuel_per_call: u64,
+    /// Maximum linear memory per plugin, in bytes.
+    pub memory_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            fuel_per_call: 10_000_000,
+            memory_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+type Subscriber = (String, Box<dyn FnMut(&Event)>);
+
+struct Plugin {
+    manifest: Manifest,
+    state: PluginState,
+    module: Module,
+    store: Option<Store<StoreLimits>>,
+    instance: Option<Instance>,
+}
+
+/// The `PluxCore` kernel. Embed one per host process.
+pub struct Kernel {
+    engine: Engine,
+    limits: Limits,
+    granted: HashSet<Capability>,
+    plugins: HashMap<String, Plugin>,
+    services: HashMap<String, String>,
+    subscribers: Vec<Subscriber>,
+}
+
+impl Kernel {
+    /// Create a kernel granting no capabilities.
+    ///
+    /// # Errors
+    /// Returns an error if the Wasm engine cannot be created.
+    pub fn new() -> Result<Self, KernelError> {
+        Self::with_grants(HashSet::new(), Limits::default())
+    }
+
+    /// Create a kernel with host-granted capabilities and limits.
+    ///
+    /// # Errors
+    /// Returns an error if the Wasm engine cannot be created.
+    pub fn with_grants(granted: HashSet<Capability>, limits: Limits) -> Result<Self, KernelError> {
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).map_err(|e| KernelError::Runtime {
+            id: "kernel".into(),
+            message: e.to_string(),
+        })?;
+        Ok(Self {
+            engine,
+            limits,
+            granted,
+            plugins: HashMap::new(),
+            services: HashMap::new(),
+            subscribers: Vec::new(),
+        })
+    }
+
+    /// Install a plugin from its manifest and Wasm bytes (binary or WAT).
+    /// The plugin starts [`PluginState::Off`]; call [`Kernel::enable`].
+    ///
+    /// # Errors
+    /// Invalid manifest, duplicate id, ungranted capability, or a module
+    /// that fails to compile.
+    pub fn install(&mut self, manifest: Manifest, wasm: &[u8]) -> Result<(), KernelError> {
+        manifest.validate().map_err(KernelError::InvalidManifest)?;
+        if self.plugins.contains_key(&manifest.id) {
+            return Err(KernelError::AlreadyInstalled(manifest.id));
+        }
+        for capability in &manifest.capabilities {
+            if !self.granted.contains(capability) {
+                return Err(KernelError::CapabilityDenied {
+                    id: manifest.id.clone(),
+                    capability: *capability,
+                });
+            }
+        }
+        let module = Module::new(&self.engine, wasm).map_err(|e| KernelError::Runtime {
+            id: manifest.id.clone(),
+            message: e.to_string(),
+        })?;
+        self.plugins.insert(
+            manifest.id.clone(),
+            Plugin {
+                manifest,
+                state: PluginState::Off,
+                module,
+                store: None,
+                instance: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Enable an installed plugin: dependencies must already be active,
+    /// then the module is instantiated inside its sandbox.
+    ///
+    /// # Errors
+    /// Unknown id, wrong state, inactive dependency, or instantiation
+    /// failure (the plugin is marked [`PluginState::Failed`]).
+    pub fn enable(&mut self, id: &str) -> Result<(), KernelError> {
+        let plugin = self
+            .plugins
+            .get(id)
+            .ok_or_else(|| KernelError::NotFound(id.into()))?;
+        if plugin.state != PluginState::Off {
+            return Err(KernelError::BadState {
+                id: id.into(),
+                state: plugin.state,
+            });
+        }
+        for dependency in &plugin.manifest.requires {
+            let active = self
+                .plugins
+                .get(dependency)
+                .is_some_and(|p| p.state == PluginState::Active);
+            if !active {
+                return Err(KernelError::MissingDependency {
+                    id: id.into(),
+                    dependency: dependency.clone(),
+                });
+            }
+        }
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(self.limits.memory_bytes)
+            .build();
+        let mut store = Store::new(&self.engine, limits);
+        store.limiter(|l| l);
+        let _ = store.set_fuel(self.limits.fuel_per_call);
+        let linker = Linker::new(&self.engine);
+        let plugin = self
+            .plugins
+            .get_mut(id)
+            .ok_or_else(|| KernelError::NotFound(id.into()))?;
+        plugin.state = PluginState::Pending;
+        match linker.instantiate(&mut store, &plugin.module) {
+            Ok(instance) => {
+                plugin.store = Some(store);
+                plugin.instance = Some(instance);
+                plugin.state = PluginState::Active;
+                for service in &plugin.manifest.provides {
+                    self.services.insert(service.clone(), id.into());
+                }
+                Ok(())
+            }
+            Err(e) => {
+                plugin.state = PluginState::Failed;
+                Err(KernelError::Runtime {
+                    id: id.into(),
+                    message: e.to_string(),
+                })
+            }
+        }
+    }
+
+    /// Disable a plugin: its instance and registrations are revoked.
+    /// Other plugins are unaffected.
+    ///
+    /// # Errors
+    /// Unknown id.
+    pub fn disable(&mut self, id: &str) -> Result<(), KernelError> {
+        let plugin = self
+            .plugins
+            .get_mut(id)
+            .ok_or_else(|| KernelError::NotFound(id.into()))?;
+        plugin.instance = None;
+        plugin.store = None;
+        plugin.state = PluginState::Off;
+        self.services.retain(|_, owner| owner != id);
+        Ok(())
+    }
+
+    /// Uninstall a plugin completely.
+    ///
+    /// # Errors
+    /// Unknown id.
+    pub fn uninstall(&mut self, id: &str) -> Result<(), KernelError> {
+        self.disable(id)?;
+        self.plugins.remove(id);
+        Ok(())
+    }
+
+    /// Current state of a plugin, if installed.
+    #[must_use]
+    pub fn state(&self, id: &str) -> Option<PluginState> {
+        self.plugins.get(id).map(|p| p.state)
+    }
+
+    /// Which active plugin provides a service, if any.
+    #[must_use]
+    pub fn service_provider(&self, service: &str) -> Option<&str> {
+        self.services.get(service).map(String::as_str)
+    }
+
+    /// Call an exported `fn(i64) -> i64` on an active plugin.
+    /// Fuel and memory limits apply; a trap fails the call only.
+    ///
+    /// # Errors
+    /// Unknown id, plugin not active, missing export, or a trap
+    /// (including fuel exhaustion).
+    pub fn call_i64(&mut self, id: &str, export: &str, arg: i64) -> Result<i64, KernelError> {
+        let plugin = self
+            .plugins
+            .get_mut(id)
+            .ok_or_else(|| KernelError::NotFound(id.into()))?;
+        if plugin.state != PluginState::Active {
+            return Err(KernelError::BadState {
+                id: id.into(),
+                state: plugin.state,
+            });
+        }
+        let bad_state = || KernelError::BadState {
+            id: id.into(),
+            state: plugin.state,
+        };
+        let instance = plugin.instance.ok_or_else(bad_state)?;
+        let store = plugin.store.as_mut().ok_or_else(bad_state)?;
+        let func = instance
+            .get_typed_func::<i64, i64>(&mut *store, export)
+            .map_err(|e| KernelError::Runtime {
+                id: id.into(),
+                message: e.to_string(),
+            })?;
+        let _ = store.set_fuel(self.limits.fuel_per_call);
+        func.call(&mut *store, arg)
+            .map_err(|e| KernelError::Runtime {
+                id: id.into(),
+                message: e.to_string(),
+            })
+    }
+
+    /// Subscribe the host to a topic on the event bus.
+    pub fn subscribe(&mut self, topic: &str, handler: impl FnMut(&Event) + 'static) {
+        self.subscribers.push((topic.into(), Box::new(handler)));
+    }
+
+    /// Publish an event to all subscribers of its topic.
+    pub fn publish(&mut self, event: &Event) {
+        for (topic, handler) in &mut self.subscribers {
+            if *topic == event.topic {
+                handler(event);
+            }
+        }
+    }
+}
