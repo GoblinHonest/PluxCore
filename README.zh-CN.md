@@ -8,7 +8,7 @@ PluxCore 只做核心：一个通用插件微内核。业务功能、界面渲�
 （包括 miuix）、宿主能力，全部是插件。同一份插件，客户端和
 服务端都能装、能跑、能卸。
 
-> 状态：内核 v0.1 已跑通（27 个测试、clippy 零警告）。客户端宿主壳
+> 状态：内核 v0.1 已跑通（28 个测试、clippy 零警告）。客户端宿主壳
 > 是脚手架，尚未接入内核。1.0 前 API 可能调整。
 
 ## 为什么用 PluxCore
@@ -50,7 +50,7 @@ PluxCore 只做核心：一个通用插件微内核。业务功能、界面渲�
 
 ```bash
 cd crates
-cargo test                          # 27 个测试：生命周期/权限/沙箱/包格式
+cargo test                          # 28 个测试：生命周期/权限/沙箱/包格式
 cargo run --example server_host     # 服务端宿主：热装插件、调用、热卸
 ```
 
@@ -78,7 +78,7 @@ cargo run --example server_host     # 服务端宿主：热装插件、调用、
 - [ ] 客户端宿主接入内核（Android / 桌面 / Web）
 - [x] 插件签名（Ed25519，信任发布者密钥）
 - [x] 热升级带回滚；依赖排序批量启停
-- [ ] 服务端宿主（Docker）+ .NET 嵌入
+- [x] 服务端宿主（HTTP + Docker）+ C FFI（.NET/Go/Swift 嵌入）
 
 ## 诚实边界
 

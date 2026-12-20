@@ -1,0 +1,19 @@
+[package]
+name = "pluxcore-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "C ABI for embedding the PluxCore kernel from .NET, Go, Swift, Kotlin and any FFI-capable host."
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+pluxcore-kernel = { path = "../pluxcore-kernel" }
+
+[lints.clippy]
+all = "deny"
+pedantic = "warn"
+
+[dev-dependencies]
+pluxcore-abstractions = { path = "../pluxcore-abstractions" }

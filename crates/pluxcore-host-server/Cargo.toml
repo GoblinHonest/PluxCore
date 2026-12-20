@@ -1,0 +1,13 @@
+[package]
+name = "pluxcore-host-server"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "PluxCore server host: embed the kernel, hot-install .ppkg plugins over HTTP, Docker-ready."
+
+[dependencies]
+pluxcore-kernel = { path = "../pluxcore-kernel" }
+
+[lints.clippy]
+all = "deny"
+pedantic = "warn"

@@ -96,7 +96,7 @@ impl Default for Limits {
     }
 }
 
-type Subscriber = (String, Box<dyn FnMut(&Event)>);
+type Subscriber = (String, Box<dyn FnMut(&Event) + Send>);
 
 struct Plugin {
     manifest: Manifest,
@@ -583,7 +583,7 @@ impl Kernel {
     }
 
     /// Subscribe the host to a topic on the event bus.
-    pub fn subscribe(&mut self, topic: &str, handler: impl FnMut(&Event) + 'static) {
+    pub fn subscribe(&mut self, topic: &str, handler: impl FnMut(&Event) + Send + 'static) {
         self.subscribers.push((topic.into(), Box::new(handler)));
     }
 
