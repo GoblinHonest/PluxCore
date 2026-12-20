@@ -2,6 +2,8 @@
 
 **Everything is a plugin, including the UI, everywhere.**
 
+English | [简体中文](README.zh-CN.md)
+
 PluxCore is only the core: a general-purpose plugin microkernel.
 Business features, UI renderers (miuix included) and host capabilities
 are all plugins. The same plugin runs on client and server.
@@ -11,10 +13,24 @@ hot install/uninstall) + UniFFI bridge + Kotlin Compose Multiplatform.
 Targets: Android / iOS / macOS / Windows / Linux / Web (Wasm) / Docker.
 
 ## Layout
-- `rust/core` — business logic & hot paths. Release profile is maxed
-  (fat LTO, codegen-units=1, panic=abort, mimalloc).
-- `composeApp` — shared UI. miuix theme, Scaffold, navigation.
-  Platform entries: androidMain / iosMain / desktopMain / wasmJsMain.
+- `crates/pluxcore-abstractions` — contracts: manifest, capabilities,
+  lifecycle, events. Plugin authors depend only on this.
+- `crates/pluxcore-kernel` — microkernel: Wasmtime sandbox, lifecycle,
+  capability guard, fuel/memory limits, event bus, service registry,
+  `.ppkg` package format with SHA-256 integrity.
+- `composeApp` — client host shell. Kotlin Compose Multiplatform,
+  miuix as the default renderer plugin.
+- `rust/core` — native performance core & UniFFI bridge.
+
+## Quick start
+```bash
+cd crates
+cargo test                       # lifecycle / capability / sandbox / package
+cargo run --example server_host  # hot-install a plugin, call it, hot-uninstall
+```
+
+Architecture: [docs/architecture.md](docs/architecture.md) ·
+[中文架构说明](docs/architecture.zh-CN.md)
 
 ## Performance rules
 1. Coarse-grained bridge APIs: one call = one whole job, batched data.

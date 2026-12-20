@@ -1,0 +1,87 @@
+# PluxCore
+
+**万物皆插件，包括界面，哪里都能跑。**
+
+[English](README.md) | 简体中文
+
+PluxCore 只做核心：一个通用插件微内核。业务功能、界面渲染器
+（包括 miuix）、宿主能力，全部是插件。同一份插件，客户端和
+服务端都能装、能跑、能卸。
+
+## 为什么用 PluxCore
+
+- **连 UI 都是插件**：业务插件声明界面结构，渲染插件负责绘制。
+  miuix 是默认渲染器，可换成 Material、iOS 风格，服务端干脆不装，
+  界面声明直接转 API。
+- **跨端同一份插件**：Wasm 包一份，Android / iOS / 桌面 / Web /
+  服务器 / Docker 全装，写一次到处跑。
+- **沙箱隔离**：插件在 Wasm 沙箱里运行，CPU 燃料和内存都有上限，
+  死循环、内存爆了只死自己，不拖垮宿主。
+- **权限守门**：插件在清单里声明要什么权限，宿主批准才给，
+  没声明的一律拒绝。第三方插件也偷不了数据。
+- **热插拔**：功能以 `.ppkg` 插件包交付，运行时安装、启用、
+  停用、卸载，宿主不用重新发布、不用重启。
+
+## 内核只做五件事
+
+1. **装载**：校验清单、检查权限、编译 Wasm。
+2. **生命周期**：`Off → Pending → Active → Failed → Disposed`，
+   依赖先行、逆序销毁、崩溃隔离。
+3. **沙箱**：Wasmtime 引擎，燃料限流 + 内存封顶。
+4. **权限**：清单声明、宿主批准、内核守门。
+5. **通信**：插件不许直接串门，事件总线广播、服务注册表互调。
+
+市场、存储、配置、日志不是内核的职责——它们属于宿主，
+或以官方插件形式提供。内核不越界。
+
+## 结构
+
+| 目录 | 职责 |
+| --- | --- |
+| `crates/pluxcore-abstractions` | 契约层：清单、权限、生命周期、事件。插件作者只依赖它 |
+| `crates/pluxcore-kernel` | 微内核：装载、生命周期、沙箱、权限、事件总线、服务注册表 |
+| `composeApp` | 客户端宿主壳：Kotlin Compose Multiplatform + miuix 渲染插件 |
+| `rust/core` | 原生性能核心：热点逻辑、UniFFI 桥接 |
+
+## 快速开始
+
+```bash
+cd crates
+cargo test                          # 13 个测试：生命周期/权限/沙箱/包格式
+cargo run --example server_host     # 服务端宿主：热装插件、调用、热卸
+```
+
+服务端宿主示例输出：
+
+```
+[host] plugin acme.pricing active, provides pricing
+[host] price_with_tax(10000) = 11000
+[host] event order.created from acme.pricing: {"total":11000}
+[host] plugin acme.pricing uninstalled, host still running
+```
+
+## 插件形态
+
+- **Wasm 插件**（主形态）：沙箱、热插拔、全平台一份包。
+  任何能编译 Wasm 的语言都能写：Rust、Go、C、.NET、JS/TS。
+- **原生插件**：编译期链接，给极致性能和硬件访问（如 miuix 渲染器）。
+- **资源插件**：主题、语言包、静态资源。
+
+## 诚实边界
+
+- 内核不让烂代码变快；它提供顶级性能的地基
+  （Rust + Wasm JIT + 按需装载），上限拉满。
+- Wasm 插件永远碰不到系统权限（文件、进程、硬件），
+  那些属于原生插件和宿主。
+- 做不到的写在前面，不吹。
+
+## 质量标准
+
+- clippy all + pedantic 零警告，unsafe 全面禁用
+- 生命周期、权限、沙箱边界全部有测试守着
+- 契约只增不改，破坏性变更必须升大版本
+- 架构文档见 [docs/architecture.md](docs/architecture.md)
+
+## 许可
+
+MIT
