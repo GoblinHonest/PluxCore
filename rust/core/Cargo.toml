@@ -1,0 +1,23 @@
+[package]
+name = "miucore-core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+uniffi = { version = "0.33", features = ["cli"] }
+mimalloc = { version = "0.1.52", default-features = false }
+rayon = "1.12"
+crossbeam-channel = "0.5.17"
+
+[build-dependencies]
+uniffi = { version = "0.33", features = ["build"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+opt-level = 3
+strip = true
