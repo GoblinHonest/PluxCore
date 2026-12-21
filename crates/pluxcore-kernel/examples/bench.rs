@@ -111,6 +111,27 @@ fn main() {
         500_000.0,
     );
 
+    // AOT disk cache: a fresh kernel installs from the compiled
+    // artifact instead of recompiling (cold-start path).
+    let cache_dir =
+        std::env::temp_dir().join(format!("pluxcore-bench-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    {
+        let mut warm = Kernel::with_aot_cache(&cache_dir).expect("warm kernel");
+        warm.install(manifest("bench.cached"), WAT.as_bytes())
+            .expect("warm install");
+    }
+    let mut cold = Kernel::with_aot_cache(&cache_dir).expect("cold kernel");
+    let start = Instant::now();
+    cold.install(manifest("bench.cached"), WAT.as_bytes())
+        .expect("cached install");
+    all_ok &= report(
+        "install_aot_cached",
+        start.elapsed().as_secs_f64() * 1e6,
+        5_000.0,
+    );
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
     if all_ok {
         println!("[bench] all budgets OK");
     } else {

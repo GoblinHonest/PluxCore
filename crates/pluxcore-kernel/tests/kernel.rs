@@ -644,3 +644,44 @@ fn batch_call_matches_single_calls() {
         vec![2, 4, 6]
     );
 }
+
+#[test]
+fn aot_cache_survives_kernel_restart() {
+    fn count_files(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|e| {
+                    let path = e.path();
+                    if path.is_dir() { count_files(&path) } else { 1 }
+                })
+                .sum()
+        })
+    }
+
+    let dir = std::env::temp_dir().join(format!("pluxcore-aot-cache-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // First kernel compiles and populates the cache.
+    {
+        let mut kernel = Kernel::with_aot_cache(&dir).unwrap();
+        kernel
+            .install(manifest("acme.greeter"), GREETER_WAT.as_bytes())
+            .unwrap();
+        kernel.enable("acme.greeter").unwrap();
+        assert_eq!(kernel.call_i64("acme.greeter", "double", 21).unwrap(), 42);
+    }
+    assert!(count_files(&dir) > 0, "cache directory must hold artifacts");
+
+    // A fresh kernel on the same directory installs from cache and
+    // the plugin still runs correctly.
+    {
+        let mut kernel = Kernel::with_aot_cache(&dir).unwrap();
+        kernel
+            .install(manifest("acme.greeter"), GREETER_WAT.as_bytes())
+            .unwrap();
+        kernel.enable("acme.greeter").unwrap();
+        assert_eq!(kernel.call_i64("acme.greeter", "double", 21).unwrap(), 42);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

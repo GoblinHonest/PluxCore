@@ -25,6 +25,7 @@ pub mod package;
 pub mod signing;
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,8 +34,8 @@ use pluxcore_abstractions::{
     HOST_STORAGE_GET, HOST_STORAGE_SET, Manifest, PluginKind, PluginState, ui::UiNode,
 };
 use wasmtime::{
-    Config, Engine, Instance, Linker, Module, PoolingAllocationConfig, Store, StoreLimits,
-    StoreLimitsBuilder, TypedFunc,
+    Cache, CacheConfig, Config, Engine, Instance, Linker, Module, PoolingAllocationConfig, Store,
+    StoreLimits, StoreLimitsBuilder, TypedFunc,
 };
 
 /// Errors the kernel can return. Plugin failures are isolated: a failing
@@ -371,7 +372,46 @@ impl Kernel {
     /// # Errors
     /// Returns an error if the Wasm engine cannot be created.
     pub fn with_grants(granted: HashSet<Capability>, limits: Limits) -> Result<Self, KernelError> {
-        Self::build(granted, limits, false)
+        Self::build(granted, limits, false, None)
+    }
+
+    /// Create a kernel with an on-disk AOT compilation cache at `dir`.
+    ///
+    /// The first install of a plugin compiles it and stores the
+    /// compiled artifact under `dir`; later kernels (cold starts,
+    /// restarts, other processes sharing the directory) load the
+    /// artifact instead of recompiling, so install drops from
+    /// compile time to file-read time. Cache entries are keyed by
+    /// the Wasm bytes and the engine configuration, and stale or
+    /// incompatible entries are ignored and rebuilt — the cache is
+    /// an optimization only, never a correctness input. The
+    /// directory is created if missing and must be host-private:
+    /// treat it with the same trust as the plugin directory itself.
+    ///
+    /// # Errors
+    /// Returns an error if the directory cannot be created or the
+    /// Wasm engine cannot be created.
+    pub fn with_aot_cache(dir: impl AsRef<Path>) -> Result<Self, KernelError> {
+        Self::build(
+            HashSet::new(),
+            Limits::default(),
+            false,
+            Some(dir.as_ref().to_path_buf()),
+        )
+    }
+
+    /// Create a kernel with host-granted capabilities, limits and an
+    /// on-disk AOT compilation cache. See [`Kernel::with_aot_cache`].
+    ///
+    /// # Errors
+    /// Returns an error if the directory cannot be created or the
+    /// Wasm engine cannot be created.
+    pub fn with_grants_and_aot_cache(
+        granted: HashSet<Capability>,
+        limits: Limits,
+        dir: impl AsRef<Path>,
+    ) -> Result<Self, KernelError> {
+        Self::build(granted, limits, false, Some(dir.as_ref().to_path_buf()))
     }
 
     /// Create a kernel on the Pulley interpreter instead of the JIT.
@@ -382,15 +422,34 @@ impl Kernel {
     /// # Errors
     /// Returns an error if the Wasm engine cannot be created.
     pub fn interpreter() -> Result<Self, KernelError> {
-        Self::build(HashSet::new(), Limits::default(), true)
+        Self::build(HashSet::new(), Limits::default(), true, None)
     }
 
     fn build(
         granted: HashSet<Capability>,
         limits: Limits,
         interpreter: bool,
+        aot_cache_dir: Option<PathBuf>,
     ) -> Result<Self, KernelError> {
         let mut config = Config::new();
+        if let Some(dir) = aot_cache_dir {
+            std::fs::create_dir_all(&dir).map_err(|e| KernelError::Runtime {
+                id: "kernel".into(),
+                message: format!("cannot create AOT cache directory {}: {e}", dir.display()),
+            })?;
+            // Wasmtime requires an absolute cache directory.
+            let dir = std::fs::canonicalize(&dir).map_err(|e| KernelError::Runtime {
+                id: "kernel".into(),
+                message: format!("cannot resolve AOT cache directory {}: {e}", dir.display()),
+            })?;
+            let mut cache_config = CacheConfig::new();
+            cache_config.with_directory(dir);
+            let cache = Cache::new(cache_config).map_err(|e| KernelError::Runtime {
+                id: "kernel".into(),
+                message: e.to_string(),
+            })?;
+            config.cache(Some(cache));
+        }
         config.consume_fuel(true);
         // Compile for speed, in parallel: install latency is paid
         // once, call latency is paid forever.

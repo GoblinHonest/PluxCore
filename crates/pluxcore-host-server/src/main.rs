@@ -5,7 +5,9 @@
 //! exports — no host restart, no redeploy. Docker-ready.
 //!
 //! Env: `PLUXCORE_ADDR` (default `127.0.0.1:7788`),
-//! `PLUXCORE_PLUGIN_DIR` (optional; `.ppkg` files installed at boot).
+//! `PLUXCORE_PLUGIN_DIR` (optional; `.ppkg` files installed at boot),
+//! `PLUXCORE_CACHE_DIR` (optional; on-disk AOT compilation cache so
+//! restarts load compiled plugins instead of recompiling them).
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +19,11 @@ use pluxcore_kernel::Kernel;
 
 fn main() -> std::io::Result<()> {
     let addr = std::env::var("PLUXCORE_ADDR").unwrap_or_else(|_| "127.0.0.1:7788".into());
-    let kernel = Arc::new(Mutex::new(Kernel::new().expect("kernel must start")));
+    let kernel = match std::env::var("PLUXCORE_CACHE_DIR") {
+        Ok(dir) => Kernel::with_aot_cache(&dir).expect("kernel must start"),
+        Err(_) => Kernel::new().expect("kernel must start"),
+    };
+    let kernel = Arc::new(Mutex::new(kernel));
 
     if let Ok(dir) = std::env::var("PLUXCORE_PLUGIN_DIR") {
         install_from_dir(&kernel, &dir);
