@@ -12,7 +12,7 @@ Rust kernel + Wasm plugins (sandboxed, capability permissions,
 hot install/uninstall) + UniFFI bridge + Kotlin Compose Multiplatform.
 Targets: Android / iOS / macOS / Windows / Linux / Web (Wasm) / Docker.
 
-> Status: kernel v0.1 working (34 tests, clippy clean). Client host
+> Status: kernel v0.1 working (36 tests, clippy clean). Client host
 > shell is scaffolded, not yet wired to the kernel. APIs may change
 > before 1.0.
 
@@ -50,10 +50,12 @@ links each one only when the manifest declares the matching capability
 | `pluxcore.storage_get` | `(i64) -> i64` | `storage` | Read this plugin's isolated key-value storage; missing keys read as 0 |
 | `pluxcore.storage_set` | `(i64, i64) -> ()` | `storage` | Write this plugin's isolated key-value storage (survives disable/enable and upgrade) |
 | `pluxcore.notify` | `(i64) -> ()` | `notify` | Post a notification code to the host (`Kernel::drain_notifications`) |
+| `pluxcore.net_fetch` | `(i32,i32,i32,i32) -> i32` | `network` | Fetch a URL through the host-injected handler; body written to plugin memory |
 
-Honest boundary: `network` is a declared/granted capability only — no
-host function exists for it yet, and importing e.g. `pluxcore.network`
-fails enable.
+All five capabilities now have host functions. The kernel itself never
+touches the network: `net_fetch` runs the handler the host injected
+(`Kernel::set_net_handler`), and the host owns policy — allowlists,
+auth, rate limits. No handler means fetches return -1.
 
 ## Performance rules
 1. Coarse-grained bridge APIs: one call = one whole job, batched data.
@@ -70,7 +72,7 @@ fails enable.
 - [x] Plugin signing (Ed25519, trusted publisher keys)
 - [x] Hot upgrade with rollback; dependency-ordered enable/disable-all
 - [x] Server host (HTTP + Docker) + C FFI for .NET/Go/Swift embedding
-- [x] Host functions: capability-gated `clock` / `random` / `storage_get` / `storage_set` / `notify`
+- [x] Host functions: all five capabilities (`clock` / `random` / `storage` / `notify` / `network`)
 - [ ] Host functions for `network` / `storage` / `notify` (not implemented yet)
 
 ## Build (client shell scaffold, experimental)

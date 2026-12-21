@@ -15,7 +15,9 @@
 //! the host granted it; importing one undeclared makes enable fail.
 //! `storage_get`/`storage_set` give each plugin isolated key-value
 //! storage ([`Capability::Storage`]); `notify` posts a code to the
-//! host ([`Capability::Notify`]). `Network` has no host function yet.
+//! host ([`Capability::Notify`]); `net_fetch` fetches a URL through
+//! a host-injected handler ([`Capability::Network`]) — the kernel
+//! itself never touches the network.
 
 #![forbid(unsafe_code)]
 
@@ -27,8 +29,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pluxcore_abstractions::{
-    Capability, Event, HOST_CLOCK, HOST_MODULE, HOST_NOTIFY, HOST_RANDOM, HOST_STORAGE_GET,
-    HOST_STORAGE_SET, Manifest, PluginState,
+    Capability, Event, HOST_CLOCK, HOST_MODULE, HOST_NET_FETCH, HOST_NOTIFY, HOST_RANDOM,
+    HOST_STORAGE_GET, HOST_STORAGE_SET, Manifest, PluginState,
 };
 use wasmtime::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
@@ -113,13 +115,13 @@ impl Default for Limits {
 }
 
 /// Which capability a `pluxcore` host function needs, if it exists.
-/// `Network` deliberately maps to nothing: it has no host function yet.
 fn host_capability(name: &str) -> Option<Capability> {
     match name {
         HOST_CLOCK => Some(Capability::Clock),
         HOST_RANDOM => Some(Capability::Random),
         HOST_STORAGE_GET | HOST_STORAGE_SET => Some(Capability::Storage),
         HOST_NOTIFY => Some(Capability::Notify),
+        HOST_NET_FETCH => Some(Capability::Network),
         _ => None,
     }
 }
@@ -155,6 +157,11 @@ fn random_i64() -> wasmtime::Result<i64> {
 ///
 /// # Errors
 /// Returns an error if Wasmtime refuses a definition.
+/// Host-injected network fetch handler. Receives a URL, returns the
+/// response body or an error message. The host owns all policy:
+/// allowlists, authentication, rate limits, caching.
+pub type NetHandler = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
+
 /// Per-plugin store data: resource limits plus the plugin's isolated
 /// storage and the host notification queue it may post to.
 struct StoreData {
@@ -162,6 +169,7 @@ struct StoreData {
     storage: Arc<Mutex<HashMap<i64, i64>>>,
     notifications: Arc<Mutex<Vec<(String, i64)>>>,
     plugin_id: String,
+    net_handler: Option<NetHandler>,
 }
 
 fn link_host_functions(
@@ -211,7 +219,57 @@ fn link_host_functions(
             },
         )?;
     }
+    if allowed(Capability::Network) {
+        linker.func_wrap(HOST_MODULE, HOST_NET_FETCH, net_fetch)?;
+    }
     Ok(())
+}
+
+/// `pluxcore.net_fetch`: read the URL from plugin memory, run the
+/// host handler, write the body back. Negative return codes are
+/// documented on `HOST_NET_FETCH`; this never traps the plugin.
+fn net_fetch(
+    mut caller: wasmtime::Caller<'_, StoreData>,
+    url_ptr: i32,
+    url_len: i32,
+    out_ptr: i32,
+    out_cap: i32,
+) -> i32 {
+    let Some(handler) = caller.data().net_handler.clone() else {
+        return -1;
+    };
+    let Some(memory) = caller
+        .get_export("memory")
+        .and_then(wasmtime::Extern::into_memory)
+    else {
+        return -3;
+    };
+    let (Ok(url_start), Ok(url_len), Ok(out_start), Ok(out_cap)) = (
+        usize::try_from(url_ptr),
+        usize::try_from(url_len),
+        usize::try_from(out_ptr),
+        usize::try_from(out_cap),
+    ) else {
+        return -3;
+    };
+    let mut url_bytes = vec![0u8; url_len];
+    if memory.read(&caller, url_start, &mut url_bytes).is_err() {
+        return -3;
+    }
+    let Ok(url) = std::str::from_utf8(&url_bytes) else {
+        return -3;
+    };
+    let Ok(body) = handler(url) else {
+        return -2;
+    };
+    let write_len = body.len().min(out_cap);
+    if memory
+        .write(&mut caller, out_start, &body[..write_len])
+        .is_err()
+    {
+        return -3;
+    }
+    i32::try_from(write_len).unwrap_or(i32::MAX)
 }
 
 /// Check a module's `pluxcore` imports against declared+granted
@@ -271,6 +329,8 @@ pub struct Kernel {
     subscribers: Vec<Subscriber>,
     /// Notification codes posted by plugins via `pluxcore.notify`.
     notifications: Arc<Mutex<Vec<(String, i64)>>>,
+    /// Host-injected network fetch handler, if any.
+    net_handler: Option<NetHandler>,
 }
 
 impl Kernel {
@@ -301,6 +361,7 @@ impl Kernel {
             services: HashMap::new(),
             subscribers: Vec::new(),
             notifications: Arc::new(Mutex::new(Vec::new())),
+            net_handler: None,
         })
     }
 
@@ -425,6 +486,7 @@ impl Kernel {
                 storage,
                 notifications: Arc::clone(&self.notifications),
                 plugin_id: id.into(),
+                net_handler: self.net_handler.clone(),
             },
         );
         store.limiter(|data| &mut data.limits);
@@ -777,6 +839,14 @@ impl Kernel {
     }
 
     /// Subscribe the host to a topic on the event bus.
+    /// Inject the host network fetch handler used by
+    /// `pluxcore.net_fetch`. Without one, fetches return -1.
+    /// Plugins enabled before this call keep the previous handler
+    /// until re-enabled.
+    pub fn set_net_handler(&mut self, handler: NetHandler) {
+        self.net_handler = Some(handler);
+    }
+
     /// Drain notification codes plugins posted via `pluxcore.notify`,
     /// as `(plugin_id, code)` pairs in posting order.
     pub fn drain_notifications(&mut self) -> Vec<(String, i64)> {

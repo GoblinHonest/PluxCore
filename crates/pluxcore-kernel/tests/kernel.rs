@@ -490,3 +490,63 @@ fn undeclared_storage_import_fails_enable() {
     ));
     assert_eq!(kernel.state("acme.sneaky"), Some(PluginState::Failed));
 }
+
+const NET_WAT: &str = r#"
+(module
+  (import "pluxcore" "net_fetch" (func $fetch (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "https://example.com/data")
+  (func (export "go") (param i64) (result i64)
+    (i64.extend_i32_s
+      (call $fetch (i32.const 0) (i32.const 24) (i32.const 100) (i32.const 64))))
+  (func (export "byte_at") (param i64) (result i64)
+    (i64.load8_u (i32.wrap_i64 (local.get 0)))))
+"#;
+
+#[test]
+fn net_fetch_through_host_handler_and_error_codes() {
+    let granted = HashSet::from([Capability::Network]);
+    let mut kernel = Kernel::with_grants(granted, Limits::default()).unwrap();
+    let mut m = manifest("acme.fetcher");
+    m.capabilities = vec![Capability::Network];
+    kernel.install(m, NET_WAT.as_bytes()).unwrap();
+    kernel.enable("acme.fetcher").unwrap();
+    // No handler injected yet: -1, plugin stays alive.
+    assert_eq!(kernel.call_i64("acme.fetcher", "go", 0).unwrap(), -1);
+    kernel.disable("acme.fetcher").unwrap();
+    // Host handler with an allowlist policy.
+    kernel.set_net_handler(std::sync::Arc::new(|url: &str| {
+        if url.starts_with("https://example.com/") {
+            Ok(b"hello".to_vec())
+        } else {
+            Err("blocked by host policy".into())
+        }
+    }));
+    kernel.enable("acme.fetcher").unwrap();
+    assert_eq!(kernel.call_i64("acme.fetcher", "go", 0).unwrap(), 5);
+    assert_eq!(
+        kernel.call_i64("acme.fetcher", "byte_at", 100).unwrap(),
+        104
+    );
+    assert_eq!(
+        kernel.call_i64("acme.fetcher", "byte_at", 104).unwrap(),
+        111
+    );
+}
+
+#[test]
+fn undeclared_net_fetch_import_fails_enable() {
+    let granted = HashSet::from([Capability::Network]);
+    let mut kernel = Kernel::with_grants(granted, Limits::default()).unwrap();
+    kernel
+        .install(manifest("acme.sneaky-net"), NET_WAT.as_bytes())
+        .unwrap();
+    let err = kernel.enable("acme.sneaky-net").unwrap_err();
+    assert!(matches!(
+        err,
+        KernelError::CapabilityDenied {
+            capability: Capability::Network,
+            ..
+        }
+    ));
+}

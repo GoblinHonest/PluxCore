@@ -35,13 +35,16 @@ PluxCore 只做核心：通用插件微内核，客户端服务端都能用。
    | `pluxcore.storage_get` | `(i64) -> i64` | `storage` | 读插件隔离的键值存储；缺失键读作 0 |
    | `pluxcore.storage_set` | `(i64, i64) -> ()` | `storage` | 写插件隔离的键值存储 |
    | `pluxcore.notify` | `(i64) -> ()` | `notify` | 向宿主通知队列发一个通知码 |
+   | `pluxcore.net_fetch` | `(i32,i32,i32,i32) -> i32` | `network` | 经宿主注入的处理器抓取 URL 写入插件内存 |
 
    实例与 store 在插件整个活跃期保留（调用复用），链接好的
    host 函数持续可调用。存储按插件隔离，停用/启用与升级后
    保留，卸载时丢弃。通知按发送顺序排队，宿主用
-   `Kernel::drain_notifications` 取走。`network`
-   **还没有 host 函数**：声明并获批能通过安装校验，但没有
-   可 import 的东西，import 如 `pluxcore.network` 会启用失败。
+   `Kernel::drain_notifications` 取走。五种权限的 host 函数
+   已齐全。内核自己从不碰网络：`net_fetch` 委托给
+   `Kernel::set_net_handler` 注入的处理器，策略（白名单/
+   鉴权/限流）归宿主；没注入处理器时 fetch 返回 -1，
+   不 trap 插件。
 5. **通信**：插件不许直接串门；事件总线广播，服务注册表互调。
 
 ## 插件形态

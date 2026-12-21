@@ -42,15 +42,18 @@ Dependency direction is one-way: plugins → abstractions ← kernel ← host.
    | `pluxcore.storage_get` | `(i64) -> i64` | `storage` | Read the plugin's isolated key-value storage; missing keys read as 0 |
    | `pluxcore.storage_set` | `(i64, i64) -> ()` | `storage` | Write the plugin's isolated key-value storage |
    | `pluxcore.notify` | `(i64) -> ()` | `notify` | Post a notification code to the host queue |
+   | `pluxcore.net_fetch` | `(i32,i32,i32,i32) -> i32` | `network` | Fetch a URL via the host-injected handler into plugin memory |
 
    The instance and store live for the plugin's whole active life
    (calls reuse them), so linked host functions stay callable.
    Storage is per-plugin, survives disable/enable and upgrade, and
    is dropped on uninstall. Notifications queue in posting order;
    the host drains them with `Kernel::drain_notifications`.
-   `network` has **no host function yet**: declaring and being
-   granted it passes install checks, but there is nothing to
-   import, and importing e.g. `pluxcore.network` fails enable.
+   All five capabilities have host functions. The kernel never
+   touches the network itself: `net_fetch` delegates to the
+   handler injected with `Kernel::set_net_handler`; the host owns
+   policy (allowlists, auth, rate limits), and with no handler
+   fetches return -1 without trapping the plugin.
 5. **Communication** — plugins never talk directly; event bus for
    broadcast, service registry for provided capabilities.
 

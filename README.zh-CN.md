@@ -8,7 +8,7 @@ PluxCore 只做核心：一个通用插件微内核。业务功能、界面渲�
 （包括 miuix）、宿主能力，全部是插件。同一份插件，客户端和
 服务端都能装、能跑、能卸。
 
-> 状态：内核 v0.1 已跑通（34 个测试、clippy 零警告）。客户端宿主壳
+> 状态：内核 v0.1 已跑通（36 个测试、clippy 零警告）。客户端宿主壳
 > 是脚手架，尚未接入内核。1.0 前 API 可能调整。
 
 ## 为什么用 PluxCore
@@ -50,7 +50,7 @@ PluxCore 只做核心：一个通用插件微内核。业务功能、界面渲�
 
 ```bash
 cd crates
-cargo test                          # 34 个测试：生命周期/权限/沙箱/包格式/host 函数
+cargo test                          # 36 个测试：生命周期/权限/沙箱/包格式/host 函数
 cargo run --example server_host     # 服务端宿主：热装插件、调用、热卸
 ```
 
@@ -79,8 +79,7 @@ cargo run --example server_host     # 服务端宿主：热装插件、调用、
 - [x] 插件签名（Ed25519，信任发布者密钥）
 - [x] 热升级带回滚；依赖排序批量启停
 - [x] 服务端宿主（HTTP + Docker）+ C FFI（.NET/Go/Swift 嵌入）
-- [x] Host 函数：权限门控的 `clock` / `random` / `storage_get` / `storage_set` / `notify`
-- [ ] `network` 的 host 函数（尚未实现）
+- [x] Host 函数：五种权限齐全（`clock` / `random` / `storage` / `notify` / `network`）
 
 ## 诚实边界
 
@@ -96,8 +95,9 @@ cargo run --example server_host     # 服务端宿主：热装插件、调用、
   键值存储，停用/启用与升级后保留，需 `storage` 权限）、
   `pluxcore.notify(code)`（向宿主发通知码，需 `notify` 权限）。
   未声明就 import，启用直接失败（插件标记 `Failed`，不影响
-  其他插件）。`network` 目前只有声明/批准校验，还没有 host
-  函数，import 它会失败。
+  其他插件）。`pluxcore.net_fetch` 经宿主注入的处理器联网
+  （需 `network` 权限），内核自己从不碰网络，策略（白名单/
+  鉴权/限流）归宿主；没注入处理器时 fetch 返回 -1。
 - 做不到的写在前面，不吹。
 
 ## 质量标准

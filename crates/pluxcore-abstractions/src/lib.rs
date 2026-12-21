@@ -45,6 +45,16 @@ pub const HOST_STORAGE_SET: &str = "storage_set";
 /// Needs [`Capability::Notify`].
 pub const HOST_NOTIFY: &str = "notify";
 
+/// `pluxcore.net_fetch(url_ptr, url_len, out_ptr, out_cap) -> i32`:
+/// fetch a URL through the host-injected handler. The plugin exports
+/// `memory`; the URL is read from it and the response body written
+/// back, truncated to `out_cap`. Returns bytes written, or a
+/// negative code: -1 no handler, -2 handler error, -3 bad memory.
+/// The kernel itself never touches the network — the host handler
+/// owns policy (allowlists, auth, rate limits). Needs
+/// [`Capability::Network`].
+pub const HOST_NET_FETCH: &str = "net_fetch";
+
 /// A plugin manifest: identity, dependencies and capability requests.
 ///
 /// Capabilities are *requested* here and *granted* by the host. A plugin
@@ -78,18 +88,15 @@ pub struct Manifest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Capability {
-    /// Outbound network access through the host.
-    /// No host function is implemented for this yet: declaring and
-    /// being granted it passes install checks, but there is nothing
-    /// for a plugin to import or call.
+    /// Outbound network access through the host-injected fetch
+    /// handler via the [`HOST_NET_FETCH`] host function. The kernel
+    /// never touches the network itself.
     Network,
-    /// Private sandboxed key-value storage.
-    /// No host function is implemented for this yet (see
-    /// [`Capability::Network`]).
+    /// Private sandboxed key-value storage via the
+    /// [`HOST_STORAGE_GET`] / [`HOST_STORAGE_SET`] host functions.
     Storage,
-    /// Post user-visible notifications.
-    /// No host function is implemented for this yet (see
-    /// [`Capability::Network`]).
+    /// Post notification codes to the host via the [`HOST_NOTIFY`]
+    /// host function.
     Notify,
     /// Read the wall clock via the [`HOST_CLOCK`] host function:
     /// `clock() -> i64`, milliseconds since the Unix epoch.
