@@ -80,6 +80,8 @@ cargo run --example server_host     # 服务端宿主：热装插件、调用、
 - [x] 热升级带回滚；依赖排序批量启停
 - [x] 服务端宿主（HTTP + Docker）+ C FFI（.NET/Go/Swift 嵌入）
 - [x] Host 函数：五种权限齐全（`clock` / `random` / `storage` / `notify` / `network`）
+- [x] 性能预算（`cargo run --release --example bench`）
+- [x] 插件模板 + 开发指南（中英文）
 
 ## 诚实边界
 

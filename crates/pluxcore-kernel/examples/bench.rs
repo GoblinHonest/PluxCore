@@ -1,0 +1,108 @@
+//! Kernel performance budgets, Winc-style: measure, print, and fail
+//! loudly when a budget is exceeded. Run with:
+//! `cargo run --release --example bench`
+//!
+//! Budgets are generous ceilings for CI-class hardware, not targets;
+//! tighten them as the kernel matures. A regression that crosses a
+//! budget should be a deliberate decision, never a surprise.
+
+#![forbid(unsafe_code)]
+
+use std::time::Instant;
+
+use pluxcore_abstractions::{MANIFEST_SCHEMA, Manifest};
+use pluxcore_kernel::Kernel;
+
+const WAT: &str = r#"
+(module
+  (func (export "double") (param i64) (result i64)
+    (i64.mul (local.get 0) (i64.const 2))))
+"#;
+
+fn manifest(id: &str) -> Manifest {
+    Manifest {
+        schema: MANIFEST_SCHEMA,
+        id: id.into(),
+        name: id.into(),
+        version: "1.0.0".into(),
+        requires: vec![],
+        provides: vec![],
+        capabilities: vec![],
+    }
+}
+
+fn report(name: &str, micros: f64, budget_micros: f64) -> bool {
+    let ok = micros <= budget_micros;
+    println!(
+        "[bench] {name:<28} {micros:>10.1} us  budget {budget_micros:>10.1} us  {}",
+        if ok { "OK" } else { "OVER BUDGET" }
+    );
+    ok
+}
+
+fn main() {
+    let mut all_ok = true;
+
+    // Kernel creation (engine + JIT setup).
+    let start = Instant::now();
+    let mut kernel = Kernel::new().expect("kernel");
+    all_ok &= report(
+        "kernel_create",
+        start.elapsed().as_secs_f64() * 1e6,
+        50_000.0,
+    );
+
+    // Install: manifest validation + Wasm compile.
+    let start = Instant::now();
+    kernel
+        .install(manifest("bench.plugin"), WAT.as_bytes())
+        .expect("install");
+    all_ok &= report(
+        "install_compile",
+        start.elapsed().as_secs_f64() * 1e6,
+        20_000.0,
+    );
+
+    // Enable: instantiate + link.
+    let start = Instant::now();
+    kernel.enable("bench.plugin").expect("enable");
+    all_ok &= report(
+        "enable_instantiate",
+        start.elapsed().as_secs_f64() * 1e6,
+        5_000.0,
+    );
+
+    // Call overhead: 100k calls, average.
+    let calls = 100_000i64;
+    let start = Instant::now();
+    let mut acc = 0i64;
+    for i in 0..calls {
+        acc += kernel.call_i64("bench.plugin", "double", i).expect("call");
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let per_call = start.elapsed().as_secs_f64() * 1e6 / calls as f64;
+    std::hint::black_box(acc);
+    all_ok &= report("call_i64_avg", per_call, 5.0);
+
+    // Hot install of 50 plugins (compile each).
+    let start = Instant::now();
+    for i in 0..50 {
+        let id = format!("bench.p{i}");
+        kernel
+            .install(manifest(&id), WAT.as_bytes())
+            .expect("install");
+        kernel.enable(&id).expect("enable");
+    }
+    all_ok &= report(
+        "hot_install_50_plugins",
+        start.elapsed().as_secs_f64() * 1e6,
+        500_000.0,
+    );
+
+    if all_ok {
+        println!("[bench] all budgets OK");
+    } else {
+        eprintln!("[bench] BUDGET EXCEEDED");
+        std::process::exit(1);
+    }
+}
