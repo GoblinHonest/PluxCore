@@ -629,3 +629,18 @@ fn interpreter_backend_runs_same_plugins() {
     kernel.enable("acme.greeter").unwrap();
     assert_eq!(kernel.call_i64("acme.greeter", "double", 21).unwrap(), 42);
 }
+
+#[test]
+fn batch_call_matches_single_calls() {
+    let mut kernel = Kernel::new().unwrap();
+    kernel
+        .install(manifest("acme.greeter"), GREETER_WAT.as_bytes())
+        .unwrap();
+    kernel.enable("acme.greeter").unwrap();
+    assert_eq!(
+        kernel
+            .call_i64_batch("acme.greeter", "double", &[1, 2, 3])
+            .unwrap(),
+        vec![2, 4, 6]
+    );
+}

@@ -392,6 +392,10 @@ impl Kernel {
     ) -> Result<Self, KernelError> {
         let mut config = Config::new();
         config.consume_fuel(true);
+        // Compile for speed, in parallel: install latency is paid
+        // once, call latency is paid forever.
+        config.cranelift_opt_level(wasmtime::OptLevel::Speed);
+        config.parallel_compilation(true);
         // Pooling allocator: pre-reserved instance slots make
         // instantiation and memory setup near-free on the hot path.
         let mut pooling = PoolingAllocationConfig::default();
@@ -1101,6 +1105,71 @@ impl Kernel {
                 id: id.into(),
                 message: e.to_string(),
             })
+    }
+
+    /// Batch call: one kernel entry, many plugin invocations.
+    /// Amortizes per-call overhead (fuel refill, dispatch) across
+    /// the whole batch — the coarse-grained shape hosts should use
+    /// on hot paths.
+    ///
+    /// # Errors
+    /// Same as [`Kernel::call_i64`]; stops at the first failure.
+    pub fn call_i64_batch(
+        &mut self,
+        id: &str,
+        export: &str,
+        args: &[i64],
+    ) -> Result<Vec<i64>, KernelError> {
+        if self
+            .plugins
+            .get(id)
+            .is_some_and(|p| p.manifest.kind == PluginKind::Native)
+        {
+            let mut out = Vec::with_capacity(args.len());
+            for arg in args {
+                out.push(self.call_i64(id, export, *arg)?);
+            }
+            return Ok(out);
+        }
+        let plugin = self
+            .plugins
+            .get_mut(id)
+            .ok_or_else(|| KernelError::NotFound(id.into()))?;
+        if plugin.state != PluginState::Active {
+            return Err(KernelError::BadState {
+                id: id.into(),
+                state: plugin.state,
+            });
+        }
+        let bad_state = || KernelError::BadState {
+            id: id.into(),
+            state: PluginState::Active,
+        };
+        let instance = plugin.instance.ok_or_else(bad_state)?;
+        if !plugin.funcs.contains_key(export) {
+            let store = plugin.store.as_mut().ok_or_else(bad_state)?;
+            let func = instance
+                .get_typed_func::<i64, i64>(&mut *store, export)
+                .map_err(|e| KernelError::Runtime {
+                    id: id.into(),
+                    message: e.to_string(),
+                })?;
+            plugin.funcs.insert(export.into(), func);
+        }
+        let func = plugin.funcs[export].clone();
+        let store = plugin.store.as_mut().ok_or_else(bad_state)?;
+        let _ = store.set_fuel(self.limits.fuel_per_call);
+        let mut out = Vec::with_capacity(args.len());
+        for arg in args {
+            out.push(
+                func.call(&mut *store, *arg)
+                    .map_err(|e| KernelError::Runtime {
+                        id: id.into(),
+                        message: e.to_string(),
+                    })?,
+            );
+        }
+        Ok(out)
     }
 
     /// Subscribe the host to a topic on the event bus.

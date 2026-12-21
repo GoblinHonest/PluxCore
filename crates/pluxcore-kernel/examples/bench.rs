@@ -85,6 +85,17 @@ fn main() {
     std::hint::black_box(acc);
     all_ok &= report("call_i64_avg", per_call, 5.0);
 
+    // Batch call overhead: 100k invocations in one kernel entry.
+    let args: Vec<i64> = (0..calls).collect();
+    let start = Instant::now();
+    let out = kernel
+        .call_i64_batch("bench.plugin", "double", &args)
+        .expect("batch");
+    #[allow(clippy::cast_precision_loss)]
+    let per_call = start.elapsed().as_secs_f64() * 1e6 / calls as f64;
+    std::hint::black_box(out);
+    all_ok &= report("call_i64_batch_avg", per_call, 5.0);
+
     // Hot install of 50 plugins (compile each).
     let start = Instant::now();
     for i in 0..50 {
