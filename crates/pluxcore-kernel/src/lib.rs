@@ -32,7 +32,10 @@ use pluxcore_abstractions::{
     Capability, Event, HOST_CLOCK, HOST_MODULE, HOST_NET_FETCH, HOST_NOTIFY, HOST_RANDOM,
     HOST_STORAGE_GET, HOST_STORAGE_SET, Manifest, PluginKind, PluginState, ui::UiNode,
 };
-use wasmtime::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{
+    Config, Engine, Instance, Linker, Module, PoolingAllocationConfig, Store, StoreLimits,
+    StoreLimitsBuilder, TypedFunc,
+};
 
 /// Errors the kernel can return. Plugin failures are isolated: a failing
 /// plugin becomes [`PluginState::Failed`] and never takes the host down.
@@ -328,6 +331,9 @@ struct Plugin {
     storage: Arc<Mutex<HashMap<i64, i64>>>,
     /// Resource payload for `PluginKind::Resource`; empty otherwise.
     payload: Vec<u8>,
+    /// Cached exported functions: the call hot path never re-resolves
+    /// exports by name. Cleared on disable.
+    funcs: HashMap<String, TypedFunc<i64, i64>>,
 }
 
 /// The `PluxCore` kernel. Embed one per host process.
@@ -346,6 +352,9 @@ pub struct Kernel {
     net_handler: Option<NetHandler>,
     /// Registered native plugins by id.
     natives: HashMap<String, Box<dyn NativePlugin>>,
+    /// Compiled-module cache keyed by SHA-256 of the Wasm bytes:
+    /// installing the same plugin twice (or many copies) compiles once.
+    module_cache: HashMap<[u8; 32], Module>,
 }
 
 impl Kernel {
@@ -383,6 +392,14 @@ impl Kernel {
     ) -> Result<Self, KernelError> {
         let mut config = Config::new();
         config.consume_fuel(true);
+        // Pooling allocator: pre-reserved instance slots make
+        // instantiation and memory setup near-free on the hot path.
+        let mut pooling = PoolingAllocationConfig::default();
+        pooling
+            .total_core_instances(1024)
+            .total_memories(1024)
+            .max_memory_size(limits.memory_bytes);
+        config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pooling));
         if interpreter {
             let target = if cfg!(target_pointer_width = "64") {
                 "pulley64"
@@ -408,6 +425,7 @@ impl Kernel {
             notifications: Arc::new(Mutex::new(Vec::new())),
             net_handler: None,
             natives: HashMap::new(),
+            module_cache: HashMap::new(),
         })
     }
 
@@ -444,10 +462,18 @@ impl Kernel {
                 })?;
             (module, wasm.to_vec())
         } else {
-            let module = Module::new(&self.engine, wasm).map_err(|e| KernelError::Runtime {
-                id: manifest.id.clone(),
-                message: e.to_string(),
-            })?;
+            use sha2::Digest;
+            let key: [u8; 32] = sha2::Sha256::digest(wasm).into();
+            let module = if let Some(cached) = self.module_cache.get(&key) {
+                cached.clone()
+            } else {
+                let module = Module::new(&self.engine, wasm).map_err(|e| KernelError::Runtime {
+                    id: manifest.id.clone(),
+                    message: e.to_string(),
+                })?;
+                self.module_cache.insert(key, module.clone());
+                module
+            };
             (module, Vec::new())
         };
         self.plugins.insert(
@@ -460,6 +486,7 @@ impl Kernel {
                 instance: None,
                 storage: Arc::new(Mutex::new(HashMap::new())),
                 payload,
+                funcs: HashMap::new(),
             },
         );
         Ok(())
@@ -626,6 +653,7 @@ impl Kernel {
             .ok_or_else(|| KernelError::NotFound(id.into()))?;
         plugin.instance = None;
         plugin.store = None;
+        plugin.funcs.clear();
         plugin.state = PluginState::Off;
         for providers in self.services.values_mut() {
             providers.retain(|owner| owner != id);
@@ -805,6 +833,7 @@ impl Kernel {
         let old_module = std::mem::replace(&mut plugin.module, module);
         plugin.instance = None;
         plugin.store = None;
+        plugin.funcs.clear();
         plugin.state = PluginState::Off;
         if !was_active {
             return Ok(());
@@ -923,6 +952,7 @@ impl Kernel {
                 instance: None,
                 storage: Arc::new(Mutex::new(HashMap::new())),
                 payload: Vec::new(),
+                funcs: HashMap::new(),
             },
         );
         Ok(())
@@ -1053,13 +1083,18 @@ impl Kernel {
             state: plugin.state,
         };
         let instance = plugin.instance.ok_or_else(bad_state)?;
+        if !plugin.funcs.contains_key(export) {
+            let store = plugin.store.as_mut().ok_or_else(bad_state)?;
+            let func = instance
+                .get_typed_func::<i64, i64>(&mut *store, export)
+                .map_err(|e| KernelError::Runtime {
+                    id: id.into(),
+                    message: e.to_string(),
+                })?;
+            plugin.funcs.insert(export.into(), func);
+        }
+        let func = plugin.funcs[export].clone();
         let store = plugin.store.as_mut().ok_or_else(bad_state)?;
-        let func = instance
-            .get_typed_func::<i64, i64>(&mut *store, export)
-            .map_err(|e| KernelError::Runtime {
-                id: id.into(),
-                message: e.to_string(),
-            })?;
         let _ = store.set_fuel(self.limits.fuel_per_call);
         func.call(&mut *store, arg)
             .map_err(|e| KernelError::Runtime {

@@ -76,6 +76,8 @@ auth, rate limits. No handler means fetches return -1.
 - [x] Server host (HTTP + Docker) + C FFI for .NET/Go/Swift embedding
 - [x] Host functions: all five capabilities (`clock` / `random` / `storage` / `notify` / `network`)
 - [x] Performance budgets (`cargo run --release --example bench`)
+- [x] Hot-path performance: exported-function cache, compiled-module
+      cache (same plugin compiles once), pooling allocator
 - [x] Plugin template + developer guide (EN/ZH)
 - [x] Plugin-declared UI served by the kernel (`call_ui`) and the
       server host (`GET /plugins/{id}/ui`) — declarations as APIs

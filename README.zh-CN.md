@@ -81,6 +81,8 @@ cargo run --example server_host     # 服务端宿主：热装插件、调用、
 - [x] 服务端宿主（HTTP + Docker）+ C FFI（.NET/Go/Swift 嵌入）
 - [x] Host 函数：五种权限齐全（`clock` / `random` / `storage` / `notify` / `network`）
 - [x] 性能预算（`cargo run --release --example bench`）
+- [x] 热路径性能：导出函数缓存、编译模块缓存（同一插件只编译
+      一次）、池化分配器
 - [x] 插件模板 + 开发指南（中英文）
 - [x] 插件声明界面经内核读取（`call_ui`）与服务端转 API
       （`GET /plugins/{id}/ui`）
