@@ -81,8 +81,15 @@ pub fn unpack(bytes: &[u8]) -> Result<Package, KernelError> {
     }
     let manifest_len =
         u32::from_le_bytes(body[8..12].try_into().map_err(|_| fail("truncated"))?) as usize;
-    let manifest_end = 12 + manifest_len;
-    if body.len() < manifest_end + 4 {
+    // Checked arithmetic: a crafted length near u32::MAX must be a
+    // clean error on 32-bit targets too, never an overflow panic.
+    let manifest_end = 12usize
+        .checked_add(manifest_len)
+        .ok_or_else(|| fail("manifest length overflow"))?;
+    if manifest_end
+        .checked_add(4)
+        .is_none_or(|end| body.len() < end)
+    {
         return Err(fail("truncated manifest"));
     }
     let manifest: Manifest =
@@ -95,7 +102,10 @@ pub fn unpack(bytes: &[u8]) -> Result<Package, KernelError> {
             .map_err(|_| fail("truncated"))?,
     ) as usize;
     let wasm_start = manifest_end + 4;
-    if body.len() != wasm_start + wasm_len {
+    if wasm_start
+        .checked_add(wasm_len)
+        .is_none_or(|end| body.len() != end)
+    {
         return Err(fail("truncated or trailing wasm bytes"));
     }
     Ok(Package {

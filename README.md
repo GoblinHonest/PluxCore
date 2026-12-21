@@ -75,7 +75,6 @@ auth, rate limits. No handler means fetches return -1.
 - [x] Host functions: all five capabilities (`clock` / `random` / `storage` / `notify` / `network`)
 - [x] Performance budgets (`cargo run --release --example bench`)
 - [x] Plugin template + developer guide (EN/ZH)
-- [ ] Host functions for `network` / `storage` / `notify` (not implemented yet)
 
 ## Build (client shell scaffold, experimental)
 - Android: `./gradlew :composeApp:assembleRelease`
