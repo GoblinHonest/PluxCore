@@ -8,7 +8,7 @@ PluxCore 只做核心：一个通用插件微内核。业务功能、界面渲�
 （包括 miuix）、宿主能力，全部是插件。同一份插件，客户端和
 服务端都能装、能跑、能卸。
 
-> 状态：内核 v0.1 已跑通（32 个测试、clippy 零警告）。客户端宿主壳
+> 状态：内核 v0.1 已跑通（34 个测试、clippy 零警告）。客户端宿主壳
 > 是脚手架，尚未接入内核。1.0 前 API 可能调整。
 
 ## 为什么用 PluxCore
@@ -50,7 +50,7 @@ PluxCore 只做核心：一个通用插件微内核。业务功能、界面渲�
 
 ```bash
 cd crates
-cargo test                          # 32 个测试：生命周期/权限/沙箱/包格式/host 函数
+cargo test                          # 34 个测试：生命周期/权限/沙箱/包格式/host 函数
 cargo run --example server_host     # 服务端宿主：热装插件、调用、热卸
 ```
 
@@ -79,8 +79,8 @@ cargo run --example server_host     # 服务端宿主：热装插件、调用、
 - [x] 插件签名（Ed25519，信任发布者密钥）
 - [x] 热升级带回滚；依赖排序批量启停
 - [x] 服务端宿主（HTTP + Docker）+ C FFI（.NET/Go/Swift 嵌入）
-- [x] Host 函数：权限门控的 `pluxcore.clock` / `pluxcore.random`
-- [ ] `network` / `storage` / `notify` 的 host 函数（尚未实现）
+- [x] Host 函数：权限门控的 `clock` / `random` / `storage_get` / `storage_set` / `notify`
+- [ ] `network` 的 host 函数（尚未实现）
 
 ## 诚实边界
 
@@ -92,9 +92,12 @@ cargo run --example server_host     # 服务端宿主：热装插件、调用、
   且宿主批准对应权限时才链接：`pluxcore.clock() -> i64`
   （Unix 纪元以来的墙钟毫秒，需 `clock` 权限）、
   `pluxcore.random() -> i64`（宿主操作系统熵源的 64 位随机数，
-  需 `random` 权限）。未声明就 import，启用直接失败（插件标记
-  `Failed`，不影响其他插件）。`network` / `storage` / `notify`
-  目前只有声明/批准校验，还没有 host 函数，import 它们会失败。
+  需 `random` 权限）、`pluxcore.storage_get/set`（插件隔离的
+  键值存储，停用/启用与升级后保留，需 `storage` 权限）、
+  `pluxcore.notify(code)`（向宿主发通知码，需 `notify` 权限）。
+  未声明就 import，启用直接失败（插件标记 `Failed`，不影响
+  其他插件）。`network` 目前只有声明/批准校验，还没有 host
+  函数，import 它会失败。
 - 做不到的写在前面，不吹。
 
 ## 质量标准

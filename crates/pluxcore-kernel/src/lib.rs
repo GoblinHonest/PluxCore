@@ -13,7 +13,9 @@
 //! host OS entropy source, needs [`Capability::Random`]). The kernel
 //! links each one only when the manifest declares the capability and
 //! the host granted it; importing one undeclared makes enable fail.
-//! `Network`, `Storage` and `Notify` have no host functions yet.
+//! `storage_get`/`storage_set` give each plugin isolated key-value
+//! storage ([`Capability::Storage`]); `notify` posts a code to the
+//! host ([`Capability::Notify`]). `Network` has no host function yet.
 
 #![forbid(unsafe_code)]
 
@@ -21,10 +23,12 @@ pub mod package;
 pub mod signing;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pluxcore_abstractions::{
-    Capability, Event, HOST_CLOCK, HOST_MODULE, HOST_RANDOM, Manifest, PluginState,
+    Capability, Event, HOST_CLOCK, HOST_MODULE, HOST_NOTIFY, HOST_RANDOM, HOST_STORAGE_GET,
+    HOST_STORAGE_SET, Manifest, PluginState,
 };
 use wasmtime::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
@@ -109,12 +113,13 @@ impl Default for Limits {
 }
 
 /// Which capability a `pluxcore` host function needs, if it exists.
-/// `Network`, `Storage` and `Notify` deliberately map to nothing:
-/// they have no host functions yet.
+/// `Network` deliberately maps to nothing: it has no host function yet.
 fn host_capability(name: &str) -> Option<Capability> {
     match name {
         HOST_CLOCK => Some(Capability::Clock),
         HOST_RANDOM => Some(Capability::Random),
+        HOST_STORAGE_GET | HOST_STORAGE_SET => Some(Capability::Storage),
+        HOST_NOTIFY => Some(Capability::Notify),
         _ => None,
     }
 }
@@ -150,8 +155,17 @@ fn random_i64() -> wasmtime::Result<i64> {
 ///
 /// # Errors
 /// Returns an error if Wasmtime refuses a definition.
+/// Per-plugin store data: resource limits plus the plugin's isolated
+/// storage and the host notification queue it may post to.
+struct StoreData {
+    limits: StoreLimits,
+    storage: Arc<Mutex<HashMap<i64, i64>>>,
+    notifications: Arc<Mutex<Vec<(String, i64)>>>,
+    plugin_id: String,
+}
+
 fn link_host_functions(
-    linker: &mut Linker<StoreLimits>,
+    linker: &mut Linker<StoreData>,
     declared: &[Capability],
     granted: &HashSet<Capability>,
 ) -> wasmtime::Result<()> {
@@ -163,7 +177,74 @@ fn link_host_functions(
     if allowed(Capability::Random) {
         linker.func_wrap(HOST_MODULE, HOST_RANDOM, random_i64)?;
     }
+    if allowed(Capability::Storage) {
+        linker.func_wrap(
+            HOST_MODULE,
+            HOST_STORAGE_GET,
+            |caller: wasmtime::Caller<'_, StoreData>, key: i64| -> i64 {
+                caller
+                    .data()
+                    .storage
+                    .lock()
+                    .map_or(0, |map| map.get(&key).copied().unwrap_or(0))
+            },
+        )?;
+        linker.func_wrap(
+            HOST_MODULE,
+            HOST_STORAGE_SET,
+            |caller: wasmtime::Caller<'_, StoreData>, key: i64, value: i64| {
+                if let Ok(mut map) = caller.data().storage.lock() {
+                    map.insert(key, value);
+                }
+            },
+        )?;
+    }
+    if allowed(Capability::Notify) {
+        linker.func_wrap(
+            HOST_MODULE,
+            HOST_NOTIFY,
+            |caller: wasmtime::Caller<'_, StoreData>, code: i64| {
+                let data = caller.data();
+                if let Ok(mut queue) = data.notifications.lock() {
+                    queue.push((data.plugin_id.clone(), code));
+                }
+            },
+        )?;
+    }
     Ok(())
+}
+
+/// Check a module's `pluxcore` imports against declared+granted
+/// capabilities before anything is linked, so an undeclared import is
+/// a typed capability denial rather than an opaque link error.
+fn check_host_imports(
+    id: &str,
+    module: &Module,
+    declared: &[Capability],
+    granted: &HashSet<Capability>,
+) -> Option<KernelError> {
+    for import in module.imports() {
+        if import.module() != HOST_MODULE {
+            continue;
+        }
+        match host_capability(import.name()) {
+            Some(capability) if declared.contains(&capability) && granted.contains(&capability) => {
+            }
+            Some(capability) => {
+                return Some(KernelError::CapabilityDenied {
+                    id: id.into(),
+                    capability,
+                });
+            }
+            None => {
+                return Some(KernelError::Runtime {
+                    id: id.into(),
+                    message: format!("unknown host function {HOST_MODULE}.{}", import.name()),
+                });
+            }
+        }
+    }
+    None
 }
 
 type Subscriber = (String, Box<dyn FnMut(&Event) + Send>);
@@ -172,8 +253,10 @@ struct Plugin {
     manifest: Manifest,
     state: PluginState,
     module: Module,
-    store: Option<Store<StoreLimits>>,
+    store: Option<Store<StoreData>>,
     instance: Option<Instance>,
+    /// Isolated key-value storage; survives disable/enable and upgrade.
+    storage: Arc<Mutex<HashMap<i64, i64>>>,
 }
 
 /// The `PluxCore` kernel. Embed one per host process.
@@ -186,6 +269,8 @@ pub struct Kernel {
     /// is the current provider; disabling it restores the previous.
     services: HashMap<String, Vec<String>>,
     subscribers: Vec<Subscriber>,
+    /// Notification codes posted by plugins via `pluxcore.notify`.
+    notifications: Arc<Mutex<Vec<(String, i64)>>>,
 }
 
 impl Kernel {
@@ -215,6 +300,7 @@ impl Kernel {
             plugins: HashMap::new(),
             services: HashMap::new(),
             subscribers: Vec::new(),
+            notifications: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -249,6 +335,7 @@ impl Kernel {
                 module,
                 store: None,
                 instance: None,
+                storage: Arc::new(Mutex::new(HashMap::new())),
             },
         );
         Ok(())
@@ -317,38 +404,8 @@ impl Kernel {
                 });
             }
         }
-        // Host-function imports are checked against the manifest
-        // before anything is linked, so an undeclared import is a
-        // typed capability denial rather than an opaque link error.
-        // (Declared-but-ungranted cannot reach here — install and
-        // upgrade already reject it — but the granted set is checked
-        // again so enable never links on declaration alone.)
         let declared = plugin.manifest.capabilities.clone();
-        let mut denial = None;
-        for import in plugin.module.imports() {
-            if import.module() != HOST_MODULE {
-                continue;
-            }
-            match host_capability(import.name()) {
-                Some(capability)
-                    if declared.contains(&capability) && self.granted.contains(&capability) => {}
-                Some(capability) => {
-                    denial = Some(KernelError::CapabilityDenied {
-                        id: id.into(),
-                        capability,
-                    });
-                    break;
-                }
-                None => {
-                    denial = Some(KernelError::Runtime {
-                        id: id.into(),
-                        message: format!("unknown host function {HOST_MODULE}.{}", import.name()),
-                    });
-                    break;
-                }
-            }
-        }
-        if let Some(error) = denial {
+        if let Some(error) = check_host_imports(id, &plugin.module, &declared, &self.granted) {
             if let Some(plugin) = self.plugins.get_mut(id) {
                 plugin.state = PluginState::Failed;
             }
@@ -357,8 +414,20 @@ impl Kernel {
         let limits = StoreLimitsBuilder::new()
             .memory_size(self.limits.memory_bytes)
             .build();
-        let mut store = Store::new(&self.engine, limits);
-        store.limiter(|l| l);
+        let storage = self.plugins.get(id).map_or_else(
+            || Arc::new(Mutex::new(HashMap::new())),
+            |plugin| Arc::clone(&plugin.storage),
+        );
+        let mut store = Store::new(
+            &self.engine,
+            StoreData {
+                limits,
+                storage,
+                notifications: Arc::clone(&self.notifications),
+                plugin_id: id.into(),
+            },
+        );
+        store.limiter(|data| &mut data.limits);
         let _ = store.set_fuel(self.limits.fuel_per_call);
         let mut linker = Linker::new(&self.engine);
         if let Err(e) = link_host_functions(&mut linker, &declared, &self.granted) {
@@ -708,6 +777,14 @@ impl Kernel {
     }
 
     /// Subscribe the host to a topic on the event bus.
+    /// Drain notification codes plugins posted via `pluxcore.notify`,
+    /// as `(plugin_id, code)` pairs in posting order.
+    pub fn drain_notifications(&mut self) -> Vec<(String, i64)> {
+        self.notifications
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut queue| std::mem::take(&mut *queue))
+    }
+
     pub fn subscribe(&mut self, topic: &str, handler: impl FnMut(&Event) + Send + 'static) {
         self.subscribers.push((topic.into(), Box::new(handler)));
     }

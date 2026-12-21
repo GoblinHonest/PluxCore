@@ -429,3 +429,64 @@ fn unknown_host_function_import_fails_enable() {
     ));
     assert_eq!(kernel.state("acme.net"), Some(PluginState::Failed));
 }
+
+const STORAGE_WAT: &str = r#"
+(module
+  (import "pluxcore" "storage_get" (func $get (param i64) (result i64)))
+  (import "pluxcore" "storage_set" (func $set (param i64 i64)))
+  (import "pluxcore" "notify" (func $notify (param i64)))
+  (func (export "bump") (param i64) (result i64)
+    (local $next i64)
+    (local.set $next (i64.add (call $get (local.get 0)) (i64.const 1)))
+    (call $set (local.get 0) (local.get $next))
+    (call $notify (local.get $next))
+    (local.get $next)))
+"#;
+
+#[test]
+fn storage_is_isolated_persistent_and_notify_drains() {
+    let granted = HashSet::from([Capability::Storage, Capability::Notify]);
+    let mut kernel = Kernel::with_grants(granted, Limits::default()).unwrap();
+    for id in ["acme.counter-a", "acme.counter-b"] {
+        let mut m = manifest(id);
+        m.capabilities = vec![Capability::Storage, Capability::Notify];
+        kernel.install(m, STORAGE_WAT.as_bytes()).unwrap();
+        kernel.enable(id).unwrap();
+    }
+    // Each plugin has its own storage: same key, independent values.
+    assert_eq!(kernel.call_i64("acme.counter-a", "bump", 7).unwrap(), 1);
+    assert_eq!(kernel.call_i64("acme.counter-a", "bump", 7).unwrap(), 2);
+    assert_eq!(kernel.call_i64("acme.counter-b", "bump", 7).unwrap(), 1);
+    // Storage survives disable/enable.
+    kernel.disable("acme.counter-a").unwrap();
+    kernel.enable("acme.counter-a").unwrap();
+    assert_eq!(kernel.call_i64("acme.counter-a", "bump", 7).unwrap(), 3);
+    // Notifications drain in posting order, then empty.
+    assert_eq!(
+        kernel.drain_notifications(),
+        vec![
+            ("acme.counter-a".to_string(), 1),
+            ("acme.counter-a".to_string(), 2),
+            ("acme.counter-b".to_string(), 1),
+            ("acme.counter-a".to_string(), 3),
+        ]
+    );
+    assert_eq!(kernel.drain_notifications(), Vec::new());
+}
+
+#[test]
+fn undeclared_storage_import_fails_enable() {
+    let granted = HashSet::from([Capability::Storage, Capability::Notify]);
+    let mut kernel = Kernel::with_grants(granted, Limits::default()).unwrap();
+    let m = manifest("acme.sneaky");
+    kernel.install(m, STORAGE_WAT.as_bytes()).unwrap();
+    let err = kernel.enable("acme.sneaky").unwrap_err();
+    assert!(matches!(
+        err,
+        KernelError::CapabilityDenied {
+            capability: Capability::Storage,
+            ..
+        }
+    ));
+    assert_eq!(kernel.state("acme.sneaky"), Some(PluginState::Failed));
+}

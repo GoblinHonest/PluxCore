@@ -32,9 +32,14 @@ PluxCore 只做核心：通用插件微内核，客户端服务端都能用。
    | --- | --- | --- | --- |
    | `pluxcore.clock` | `() -> i64` | `clock` | Unix 纪元以来的墙钟毫秒（UTC），超出 `i64` 范围时饱和 |
    | `pluxcore.random` | `() -> i64` | `random` | 宿主操作系统熵源的 64 位随机数（`getrandom`；std 没有熵 API），按有符号整数解释；熵源失败只 trap 本次调用，不伤宿主 |
+   | `pluxcore.storage_get` | `(i64) -> i64` | `storage` | 读插件隔离的键值存储；缺失键读作 0 |
+   | `pluxcore.storage_set` | `(i64, i64) -> ()` | `storage` | 写插件隔离的键值存储 |
+   | `pluxcore.notify` | `(i64) -> ()` | `notify` | 向宿主通知队列发一个通知码 |
 
    实例与 store 在插件整个活跃期保留（调用复用），链接好的
-   host 函数持续可调用。`network`、`storage`、`notify`
+   host 函数持续可调用。存储按插件隔离，停用/启用与升级后
+   保留，卸载时丢弃。通知按发送顺序排队，宿主用
+   `Kernel::drain_notifications` 取走。`network`
    **还没有 host 函数**：声明并获批能通过安装校验，但没有
    可 import 的东西，import 如 `pluxcore.network` 会启用失败。
 5. **通信**：插件不许直接串门；事件总线广播，服务注册表互调。

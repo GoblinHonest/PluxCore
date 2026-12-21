@@ -32,6 +32,19 @@ pub const HOST_CLOCK: &str = "clock";
 /// bounded range).
 pub const HOST_RANDOM: &str = "random";
 
+/// `pluxcore.storage_get(key: i64) -> i64`: read this plugin's own
+/// isolated key-value storage; missing keys read as 0. Needs
+/// [`Capability::Storage`].
+pub const HOST_STORAGE_GET: &str = "storage_get";
+
+/// `pluxcore.storage_set(key: i64, value: i64)`: write this plugin's
+/// own isolated key-value storage. Needs [`Capability::Storage`].
+pub const HOST_STORAGE_SET: &str = "storage_set";
+
+/// `pluxcore.notify(code: i64)`: post a notification code to the host.
+/// Needs [`Capability::Notify`].
+pub const HOST_NOTIFY: &str = "notify";
+
 /// A plugin manifest: identity, dependencies and capability requests.
 ///
 /// Capabilities are *requested* here and *granted* by the host. A plugin
