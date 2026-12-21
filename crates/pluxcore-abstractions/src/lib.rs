@@ -78,6 +78,24 @@ pub struct Manifest {
     /// Capabilities this plugin requests.
     #[serde(default)]
     pub capabilities: Vec<Capability>,
+    /// Plugin form. Defaults to Wasm for older manifests.
+    #[serde(default)]
+    pub kind: PluginKind,
+}
+
+/// The three plugin forms.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginKind {
+    /// Sandboxed Wasm module (the main form).
+    #[default]
+    Wasm,
+    /// Compile-time linked native code registered by the host
+    /// (renderers, hardware access). Trusted, not sandboxed.
+    Native,
+    /// Static resources only: themes, language packs, assets.
+    /// The package payload is served verbatim, never executed.
+    Resource,
 }
 
 /// A capability a plugin may request. The host decides what to grant.
@@ -179,6 +197,7 @@ mod tests {
             requires: vec![],
             provides: vec!["greeter".into()],
             capabilities: vec![Capability::Clock],
+            kind: PluginKind::default(),
         }
     }
 

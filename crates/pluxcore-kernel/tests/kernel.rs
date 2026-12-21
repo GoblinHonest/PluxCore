@@ -28,6 +28,7 @@ fn manifest(id: &str) -> Manifest {
         requires: vec![],
         provides: vec![],
         capabilities: vec![],
+        kind: pluxcore_abstractions::PluginKind::default(),
     }
 }
 
@@ -549,4 +550,82 @@ fn undeclared_net_fetch_import_fails_enable() {
             ..
         }
     ));
+}
+
+const UI_WAT: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{\"kind\":\"column\",\"children\":[{\"kind\":\"text\",\"content\":\"hi\"},{\"kind\":\"button\",\"label\":\"Go\",\"action\":\"go\"}]}")
+  (func (export "ui_ptr") (result i32) (i32.const 0))
+  (func (export "ui_len") (result i32) (i32.const 106)))
+"#;
+
+#[test]
+fn plugin_declared_ui_roundtrips_through_kernel() {
+    use pluxcore_abstractions::ui::UiNode;
+    let mut kernel = Kernel::new().unwrap();
+    kernel
+        .install(manifest("acme.ui"), UI_WAT.as_bytes())
+        .unwrap();
+    kernel.enable("acme.ui").unwrap();
+    let ui = kernel.call_ui("acme.ui").unwrap();
+    assert_eq!(ui.node_count(), 3);
+    match ui {
+        UiNode::Column { children } => {
+            assert!(matches!(&children[0], UiNode::Text { content } if content == "hi"));
+            assert!(matches!(&children[1], UiNode::Button { action, .. } if action == "go"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn resource_and_native_plugin_forms_work() {
+    use pluxcore_abstractions::PluginKind;
+    use pluxcore_kernel::NativePlugin;
+
+    struct Doubler;
+    impl NativePlugin for Doubler {
+        fn call(&mut self, export: &str, arg: i64) -> Result<i64, String> {
+            match export {
+                "double" => Ok(arg * 2),
+                other => Err(format!("unknown export {other}")),
+            }
+        }
+    }
+
+    let mut kernel = Kernel::new().unwrap();
+    // Resource: payload served verbatim, never executed.
+    let mut theme = manifest("acme.theme-dark");
+    theme.kind = PluginKind::Resource;
+    theme.provides = vec!["theme".into()];
+    kernel.install(theme, b"{\"bg\":\"#000\"}").unwrap();
+    assert_eq!(kernel.get_resource("acme.theme-dark"), None);
+    kernel.enable("acme.theme-dark").unwrap();
+    assert_eq!(
+        kernel.get_resource("acme.theme-dark"),
+        Some(b"{\"bg\":\"#000\"}".as_slice())
+    );
+    assert_eq!(kernel.service_provider("theme"), Some("acme.theme-dark"));
+
+    // Native: host-registered, same lifecycle and call surface.
+    let mut renderer = manifest("acme.renderer");
+    renderer.provides = vec!["renderer".into()];
+    kernel.register_native(renderer, Box::new(Doubler)).unwrap();
+    assert!(kernel.call_i64("acme.renderer", "double", 21).is_err());
+    kernel.enable("acme.renderer").unwrap();
+    assert_eq!(kernel.call_i64("acme.renderer", "double", 21).unwrap(), 42);
+    assert_eq!(kernel.service_provider("renderer"), Some("acme.renderer"));
+    kernel.uninstall("acme.renderer").unwrap();
+    assert_eq!(kernel.state("acme.renderer"), None);
+}
+
+#[test]
+fn interpreter_backend_runs_same_plugins() {
+    let mut kernel = Kernel::interpreter().unwrap();
+    kernel
+        .install(manifest("acme.greeter"), GREETER_WAT.as_bytes())
+        .unwrap();
+    kernel.enable("acme.greeter").unwrap();
+    assert_eq!(kernel.call_i64("acme.greeter", "double", 21).unwrap(), 42);
 }

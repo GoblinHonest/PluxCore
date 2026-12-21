@@ -12,7 +12,7 @@ Rust kernel + Wasm plugins (sandboxed, capability permissions,
 hot install/uninstall) + UniFFI bridge + Kotlin Compose Multiplatform.
 Targets: Android / iOS / macOS / Windows / Linux / Web (Wasm) / Docker.
 
-> Status: kernel v0.1 working (36 tests, clippy clean). Client host
+> Status: kernel v0.1 working (41 tests, clippy clean). Client host
 > shell is scaffolded, not yet wired to the kernel. APIs may change
 > before 1.0.
 
@@ -60,8 +60,10 @@ auth, rate limits. No handler means fetches return -1.
 ## Performance rules
 1. Coarse-grained bridge APIs: one call = one whole job, batched data.
 2. No chatty per-item FFI calls in loops.
-3. Large buffers: zero-copy shared memory on hot paths.
-4. Rust thread pool does the work; UI thread never blocks.
+3. Large buffers cross the bridge once, not per item (net_fetch and
+   declared UI already move through plugin memory).
+4. Kernel calls are synchronous and fuel-bounded; hosts run them off
+   the UI thread.
 5. UI state updates are incremental; lists are lazy.
 
 ## Roadmap
@@ -75,6 +77,12 @@ auth, rate limits. No handler means fetches return -1.
 - [x] Host functions: all five capabilities (`clock` / `random` / `storage` / `notify` / `network`)
 - [x] Performance budgets (`cargo run --release --example bench`)
 - [x] Plugin template + developer guide (EN/ZH)
+- [x] Plugin-declared UI served by the kernel (`call_ui`) and the
+      server host (`GET /plugins/{id}/ui`) — declarations as APIs
+- [x] All three plugin forms: Wasm, native (host-registered),
+      resource (payload served verbatim)
+- [x] Pulley interpreter backend (`Kernel::interpreter`) for
+      JIT-forbidden platforms (iOS/Web); same plugins, slower
 
 ## Build (client shell scaffold, experimental)
 - Android: `./gradlew :composeApp:assembleRelease`

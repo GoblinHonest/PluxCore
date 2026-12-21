@@ -15,6 +15,7 @@ fn manifest() -> Manifest {
         requires: vec![],
         provides: vec!["greeter".into()],
         capabilities: vec![],
+        kind: pluxcore_abstractions::PluginKind::default(),
     }
 }
 

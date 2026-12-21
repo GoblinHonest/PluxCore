@@ -134,6 +134,17 @@ fn route(
             },
             Err(e) => ("400 Bad Request", error_json(&e.to_string())),
         },
+        ("GET", ["plugins", id, "ui"]) => match kernel.call_ui(id) {
+            Ok(ui) => (
+                "200 OK",
+                serde_json::to_string(&ui).unwrap_or_else(|_| "{}".into()),
+            ),
+            Err(e) => ("400 Bad Request", error_json(&e.to_string())),
+        },
+        ("GET", ["plugins", id, "resource"]) => match kernel.get_resource(id) {
+            Some(bytes) => ("200 OK", String::from_utf8_lossy(bytes).into_owned()),
+            None => ("404 Not Found", error_json("no active resource plugin")),
+        },
         ("POST", ["plugins", id, "enable"]) => respond(kernel.enable(id)),
         ("POST", ["plugins", id, "disable"]) => respond(kernel.disable(id)),
         ("DELETE", ["plugins", id]) => respond(kernel.uninstall(id)),

@@ -7,6 +7,7 @@ description = "PluxCore server host: embed the kernel, hot-install .ppkg plugins
 
 [dependencies]
 pluxcore-kernel = { path = "../pluxcore-kernel" }
+serde_json = "1"
 
 [lints.clippy]
 all = "deny"

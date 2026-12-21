@@ -16,6 +16,7 @@ fn signed_package(key: &SigningKey) -> Vec<u8> {
         requires: vec![],
         provides: vec![],
         capabilities: vec![],
+        kind: pluxcore_abstractions::PluginKind::default(),
     };
     sign_package(&pack(&manifest, WAT.as_bytes()).unwrap(), key)
 }

@@ -8,7 +8,7 @@ PluxCore 只做核心：一个通用插件微内核。业务功能、界面渲�
 （包括 miuix）、宿主能力，全部是插件。同一份插件，客户端和
 服务端都能装、能跑、能卸。
 
-> 状态：内核 v0.1 已跑通（36 个测试、clippy 零警告）。客户端宿主壳
+> 状态：内核 v0.1 已跑通（41 个测试、clippy 零警告）。客户端宿主壳
 > 是脚手架，尚未接入内核。1.0 前 API 可能调整。
 
 ## 为什么用 PluxCore
@@ -50,7 +50,7 @@ PluxCore 只做核心：一个通用插件微内核。业务功能、界面渲�
 
 ```bash
 cd crates
-cargo test                          # 36 个测试：生命周期/权限/沙箱/包格式/host 函数
+cargo test                          # 41 个测试：生命周期/权限/沙箱/包格式/host 函数
 cargo run --example server_host     # 服务端宿主：热装插件、调用、热卸
 ```
 
@@ -82,6 +82,11 @@ cargo run --example server_host     # 服务端宿主：热装插件、调用、
 - [x] Host 函数：五种权限齐全（`clock` / `random` / `storage` / `notify` / `network`）
 - [x] 性能预算（`cargo run --release --example bench`）
 - [x] 插件模板 + 开发指南（中英文）
+- [x] 插件声明界面经内核读取（`call_ui`）与服务端转 API
+      （`GET /plugins/{id}/ui`）
+- [x] 三种插件形态齐全：Wasm、原生（宿主注册）、资源（原样下发）
+- [x] Pulley 解释器后端（`Kernel::interpreter`），面向禁 JIT
+      平台（iOS/Web）；同一份插件，速度慢一个量级
 
 ## 诚实边界
 

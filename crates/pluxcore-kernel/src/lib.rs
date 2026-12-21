@@ -30,7 +30,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pluxcore_abstractions::{
     Capability, Event, HOST_CLOCK, HOST_MODULE, HOST_NET_FETCH, HOST_NOTIFY, HOST_RANDOM,
-    HOST_STORAGE_GET, HOST_STORAGE_SET, Manifest, PluginState,
+    HOST_STORAGE_GET, HOST_STORAGE_SET, Manifest, PluginKind, PluginState, ui::UiNode,
 };
 use wasmtime::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
@@ -161,6 +161,17 @@ fn random_i64() -> wasmtime::Result<i64> {
 /// response body or an error message. The host owns all policy:
 /// allowlists, authentication, rate limits, caching.
 pub type NetHandler = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// A native plugin: compile-time linked host code (renderers,
+/// hardware access). Trusted and not sandboxed — the host registers
+/// it explicitly with [`Kernel::register_native`].
+pub trait NativePlugin: Send {
+    /// Handle a call from the host or another plugin via the kernel.
+    ///
+    /// # Errors
+    /// Return a message; the kernel surfaces it as a runtime error.
+    fn call(&mut self, export: &str, arg: i64) -> Result<i64, String>;
+}
 
 /// Per-plugin store data: resource limits plus the plugin's isolated
 /// storage and the host notification queue it may post to.
@@ -315,6 +326,8 @@ struct Plugin {
     instance: Option<Instance>,
     /// Isolated key-value storage; survives disable/enable and upgrade.
     storage: Arc<Mutex<HashMap<i64, i64>>>,
+    /// Resource payload for `PluginKind::Resource`; empty otherwise.
+    payload: Vec<u8>,
 }
 
 /// The `PluxCore` kernel. Embed one per host process.
@@ -331,6 +344,8 @@ pub struct Kernel {
     notifications: Arc<Mutex<Vec<(String, i64)>>>,
     /// Host-injected network fetch handler, if any.
     net_handler: Option<NetHandler>,
+    /// Registered native plugins by id.
+    natives: HashMap<String, Box<dyn NativePlugin>>,
 }
 
 impl Kernel {
@@ -347,8 +362,38 @@ impl Kernel {
     /// # Errors
     /// Returns an error if the Wasm engine cannot be created.
     pub fn with_grants(granted: HashSet<Capability>, limits: Limits) -> Result<Self, KernelError> {
+        Self::build(granted, limits, false)
+    }
+
+    /// Create a kernel on the Pulley interpreter instead of the JIT.
+    /// This is the backend for platforms that forbid JIT compilation
+    /// (iOS, Web): same plugins, same sandbox, roughly an order of
+    /// magnitude slower execution.
+    ///
+    /// # Errors
+    /// Returns an error if the Wasm engine cannot be created.
+    pub fn interpreter() -> Result<Self, KernelError> {
+        Self::build(HashSet::new(), Limits::default(), true)
+    }
+
+    fn build(
+        granted: HashSet<Capability>,
+        limits: Limits,
+        interpreter: bool,
+    ) -> Result<Self, KernelError> {
         let mut config = Config::new();
         config.consume_fuel(true);
+        if interpreter {
+            let target = if cfg!(target_pointer_width = "64") {
+                "pulley64"
+            } else {
+                "pulley32"
+            };
+            config.target(target).map_err(|e| KernelError::Runtime {
+                id: "kernel".into(),
+                message: e.to_string(),
+            })?;
+        }
         let engine = Engine::new(&config).map_err(|e| KernelError::Runtime {
             id: "kernel".into(),
             message: e.to_string(),
@@ -362,6 +407,7 @@ impl Kernel {
             subscribers: Vec::new(),
             notifications: Arc::new(Mutex::new(Vec::new())),
             net_handler: None,
+            natives: HashMap::new(),
         })
     }
 
@@ -384,10 +430,26 @@ impl Kernel {
                 });
             }
         }
-        let module = Module::new(&self.engine, wasm).map_err(|e| KernelError::Runtime {
-            id: manifest.id.clone(),
-            message: e.to_string(),
-        })?;
+        if manifest.kind == PluginKind::Native {
+            return Err(KernelError::Runtime {
+                id: manifest.id.clone(),
+                message: "native plugins register via register_native, not install".into(),
+            });
+        }
+        let (module, payload) = if manifest.kind == PluginKind::Resource {
+            let module =
+                Module::new(&self.engine, "(module)").map_err(|e| KernelError::Runtime {
+                    id: manifest.id.clone(),
+                    message: e.to_string(),
+                })?;
+            (module, wasm.to_vec())
+        } else {
+            let module = Module::new(&self.engine, wasm).map_err(|e| KernelError::Runtime {
+                id: manifest.id.clone(),
+                message: e.to_string(),
+            })?;
+            (module, Vec::new())
+        };
         self.plugins.insert(
             manifest.id.clone(),
             Plugin {
@@ -397,6 +459,7 @@ impl Kernel {
                 store: None,
                 instance: None,
                 storage: Arc::new(Mutex::new(HashMap::new())),
+                payload,
             },
         );
         Ok(())
@@ -464,6 +527,19 @@ impl Kernel {
                     dependency: dependency.clone(),
                 });
             }
+        }
+        if plugin.manifest.kind != PluginKind::Wasm {
+            let provides = plugin.manifest.provides.clone();
+            if let Some(plugin) = self.plugins.get_mut(id) {
+                plugin.state = PluginState::Active;
+            }
+            for service in &provides {
+                let owners = self.services.entry(service.clone()).or_default();
+                if !owners.iter().any(|p| p == id) {
+                    owners.push(id.into());
+                }
+            }
+            return Ok(());
         }
         let declared = plugin.manifest.capabilities.clone();
         if let Some(error) = check_host_imports(id, &plugin.module, &declared, &self.granted) {
@@ -565,6 +641,7 @@ impl Kernel {
     pub fn uninstall(&mut self, id: &str) -> Result<(), KernelError> {
         self.disable(id)?;
         self.plugins.remove(id);
+        self.natives.remove(id);
         Ok(())
     }
 
@@ -807,7 +884,160 @@ impl Kernel {
     /// # Errors
     /// Unknown id, plugin not active, missing export, or a trap
     /// (including fuel exhaustion).
+    /// Register a native plugin (compile-time linked host code).
+    /// Its manifest kind is forced to [`PluginKind::Native`]; it then
+    /// follows the same lifecycle as any plugin.
+    ///
+    /// # Errors
+    /// Invalid manifest, duplicate id, or ungranted capability.
+    pub fn register_native(
+        &mut self,
+        mut manifest: Manifest,
+        plugin: Box<dyn NativePlugin>,
+    ) -> Result<(), KernelError> {
+        manifest.kind = PluginKind::Native;
+        manifest.validate().map_err(KernelError::InvalidManifest)?;
+        if self.plugins.contains_key(&manifest.id) {
+            return Err(KernelError::AlreadyInstalled(manifest.id));
+        }
+        for capability in &manifest.capabilities {
+            if !self.granted.contains(capability) {
+                return Err(KernelError::CapabilityDenied {
+                    id: manifest.id.clone(),
+                    capability: *capability,
+                });
+            }
+        }
+        let module = Module::new(&self.engine, "(module)").map_err(|e| KernelError::Runtime {
+            id: manifest.id.clone(),
+            message: e.to_string(),
+        })?;
+        self.natives.insert(manifest.id.clone(), plugin);
+        self.plugins.insert(
+            manifest.id.clone(),
+            Plugin {
+                manifest,
+                state: PluginState::Off,
+                module,
+                store: None,
+                instance: None,
+                storage: Arc::new(Mutex::new(HashMap::new())),
+                payload: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Resource payload of an active resource plugin, verbatim.
+    #[must_use]
+    pub fn get_resource(&self, id: &str) -> Option<&[u8]> {
+        self.plugins.get(id).and_then(|plugin| {
+            (plugin.manifest.kind == PluginKind::Resource && plugin.state == PluginState::Active)
+                .then_some(plugin.payload.as_slice())
+        })
+    }
+
+    /// Ask an active Wasm plugin for its declared UI. The plugin
+    /// exports `memory`, `ui_ptr() -> i32` and `ui_len() -> i32`
+    /// pointing at a JSON [`UiNode`] in its memory. Renderers draw
+    /// it; servers serve it as an API response.
+    ///
+    /// # Errors
+    /// Unknown/inactive plugin, missing exports, or invalid JSON.
+    pub fn call_ui(&mut self, id: &str) -> Result<UiNode, KernelError> {
+        let fuel = self.limits.fuel_per_call;
+        let plugin = self
+            .plugins
+            .get_mut(id)
+            .ok_or_else(|| KernelError::NotFound(id.into()))?;
+        if plugin.state != PluginState::Active || plugin.manifest.kind != PluginKind::Wasm {
+            return Err(KernelError::BadState {
+                id: id.into(),
+                state: plugin.state,
+            });
+        }
+        let bad_state = || KernelError::BadState {
+            id: id.into(),
+            state: PluginState::Active,
+        };
+        let instance = plugin.instance.ok_or_else(bad_state)?;
+        let store = plugin.store.as_mut().ok_or_else(bad_state)?;
+        let runtime = |e: wasmtime::Error| KernelError::Runtime {
+            id: id.into(),
+            message: e.to_string(),
+        };
+        let _ = store.set_fuel(fuel);
+        let ptr = instance
+            .get_typed_func::<(), i32>(&mut *store, "ui_ptr")
+            .map_err(runtime)?
+            .call(&mut *store, ())
+            .map_err(runtime)?;
+        let len = instance
+            .get_typed_func::<(), i32>(&mut *store, "ui_len")
+            .map_err(runtime)?
+            .call(&mut *store, ())
+            .map_err(runtime)?;
+        let memory =
+            instance
+                .get_memory(&mut *store, "memory")
+                .ok_or_else(|| KernelError::Runtime {
+                    id: id.into(),
+                    message: "plugin does not export memory".into(),
+                })?;
+        let (Ok(start), Ok(len)) = (usize::try_from(ptr), usize::try_from(len)) else {
+            return Err(KernelError::Runtime {
+                id: id.into(),
+                message: "ui_ptr/ui_len out of range".into(),
+            });
+        };
+        if len > 1_048_576 {
+            return Err(KernelError::Runtime {
+                id: id.into(),
+                message: "declared UI too large".into(),
+            });
+        }
+        let mut bytes = vec![0u8; len];
+        memory
+            .read(&*store, start, &mut bytes)
+            .map_err(|e| KernelError::Runtime {
+                id: id.into(),
+                message: e.to_string(),
+            })?;
+        serde_json::from_slice(&bytes).map_err(|e| KernelError::Runtime {
+            id: id.into(),
+            message: format!("invalid UiNode JSON: {e}"),
+        })
+    }
+
+    /// Call an exported `fn(i64) -> i64` on an active plugin
+    /// (Wasm or native). Fuel is refilled per call.
+    ///
+    /// # Errors
+    /// Unknown/inactive plugin, missing export, or a trap.
     pub fn call_i64(&mut self, id: &str, export: &str, arg: i64) -> Result<i64, KernelError> {
+        if self
+            .plugins
+            .get(id)
+            .is_some_and(|p| p.manifest.kind == PluginKind::Native)
+        {
+            let state = self.plugins[id].state;
+            if state != PluginState::Active {
+                return Err(KernelError::BadState {
+                    id: id.into(),
+                    state,
+                });
+            }
+            let native = self
+                .natives
+                .get_mut(id)
+                .ok_or_else(|| KernelError::NotFound(id.into()))?;
+            return native
+                .call(export, arg)
+                .map_err(|message| KernelError::Runtime {
+                    id: id.into(),
+                    message,
+                });
+        }
         let plugin = self
             .plugins
             .get_mut(id)

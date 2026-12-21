@@ -28,6 +28,7 @@ fn manifest(id: &str) -> Manifest {
         requires: vec![],
         provides: vec![],
         capabilities: vec![],
+        kind: pluxcore_abstractions::PluginKind::default(),
     }
 }
 

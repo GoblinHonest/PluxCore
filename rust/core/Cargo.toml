@@ -10,7 +10,6 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 pluxcore-kernel = { path = "../../crates/pluxcore-kernel" }
 uniffi = { version = "0.33", features = ["cli"] }
 mimalloc = { version = "0.1.52", default-features = false }
-rayon = "1.12"
 
 [build-dependencies]
 uniffi = { version = "0.33", features = ["build"] }

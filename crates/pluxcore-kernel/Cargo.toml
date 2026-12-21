@@ -7,7 +7,7 @@ description = "PluxCore microkernel: Wasm plugin loading, lifecycle, sandbox, ca
 
 [dependencies]
 pluxcore-abstractions = { path = "../pluxcore-abstractions" }
-wasmtime = "51"
+wasmtime = { version = "51", features = ["pulley"] }
 thiserror = "2"
 serde_json = "1"
 sha2 = "0.11"

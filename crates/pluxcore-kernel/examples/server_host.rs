@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         requires: vec![],
         provides: vec!["pricing".into()],
         capabilities: vec![],
+        kind: pluxcore_abstractions::PluginKind::default(),
     };
     let package = pack(&manifest, PRICING_WAT.as_bytes())?;
     let id = kernel.install_package(&package)?;
