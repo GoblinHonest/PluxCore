@@ -536,6 +536,39 @@ fn net_fetch_through_host_handler_and_error_codes() {
 }
 
 #[test]
+fn net_fetch_rejects_oversized_url_and_response() {
+    let granted = HashSet::from([Capability::Network]);
+    let limits = Limits {
+        net_url_bytes: 8,
+        net_response_bytes: 4,
+        ..Limits::default()
+    };
+    let mut kernel = Kernel::with_grants(granted.clone(), limits).unwrap();
+    let mut m = manifest("acme.fetch-limits");
+    m.capabilities = vec![Capability::Network];
+    kernel.install(m, NET_WAT.as_bytes()).unwrap();
+    kernel.set_net_handler(std::sync::Arc::new(|_| Ok(b"hello".to_vec())));
+    kernel.enable("acme.fetch-limits").unwrap();
+    // URL is longer than eight bytes; reject before calling the handler.
+    assert_eq!(kernel.call_i64("acme.fetch-limits", "go", 0).unwrap(), -4);
+
+    let limits = Limits {
+        net_response_bytes: 4,
+        ..Limits::default()
+    };
+    let mut kernel = Kernel::with_grants(granted, limits).unwrap();
+    let mut m = manifest("acme.response-limits");
+    m.capabilities = vec![Capability::Network];
+    kernel.install(m, NET_WAT.as_bytes()).unwrap();
+    kernel.set_net_handler(std::sync::Arc::new(|_| Ok(b"hello".to_vec())));
+    kernel.enable("acme.response-limits").unwrap();
+    assert_eq!(
+        kernel.call_i64("acme.response-limits", "go", 0).unwrap(),
+        -5
+    );
+}
+
+#[test]
 fn undeclared_net_fetch_import_fails_enable() {
     let granted = HashSet::from([Capability::Network]);
     let mut kernel = Kernel::with_grants(granted, Limits::default()).unwrap();

@@ -49,7 +49,9 @@ pub const HOST_NOTIFY: &str = "notify";
 /// fetch a URL through the host-injected handler. The plugin exports
 /// `memory`; the URL is read from it and the response body written
 /// back, truncated to `out_cap`. Returns bytes written, or a
-/// negative code: -1 no handler, -2 handler error, -3 bad memory.
+/// negative code: -1 no handler, -2 handler error, -3 bad memory,
+/// -4 URL exceeds the configured limit, -5 response exceeds the
+/// configured limit.
 /// The kernel itself never touches the network — the host handler
 /// owns policy (allowlists, auth, rate limits). Needs
 /// [`Capability::Network`].

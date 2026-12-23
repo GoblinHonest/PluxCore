@@ -1,20 +1,24 @@
 # PluxCore
 
-**Everything is a plugin, including the UI, everywhere.**
+**A plugin microkernel, adapted to each host platform.**
 
 English | [简体中文](README.zh-CN.md)
 
 PluxCore is only the core: a general-purpose plugin microkernel.
 Business features, UI renderers (miuix included) and host capabilities
-are all plugins. The same plugin runs on client and server.
+are supplied by plugins or hosts. Wasm packages are reusable across
+platforms; actual support depends on the runtime backend, target
+architecture and host integration.
 
 Rust kernel + Wasm plugins (sandboxed, capability permissions,
 hot install/uninstall) + UniFFI bridge + Kotlin Compose Multiplatform.
-Targets: Android / iOS / macOS / Windows / Linux / Web (Wasm) / Docker.
+Desktop and server are the first validation targets. Android, iOS and
+Web remain experimental until their full host paths are built and verified.
 
 > Status: kernel v0.1 working (43 tests, clippy clean). Client host
-> shell is scaffolded, not yet wired to the kernel. APIs may change
-> before 1.0.
+> shell is scaffolded, not yet wired to the kernel. `rust/core` is an
+> experimental UniFFI bridge; binding generation and client integration
+> remain unfinished. APIs may change before 1.0.
 
 ## Layout
 - `crates/pluxcore-abstractions` — contracts: manifest, capabilities,
@@ -24,7 +28,7 @@ Targets: Android / iOS / macOS / Windows / Linux / Web (Wasm) / Docker.
   `.ppkg` package format with SHA-256 integrity.
 - `composeApp` — client host shell scaffold (Kotlin Compose
   Multiplatform, miuix renderer). Not yet wired to the kernel.
-- `rust/core` — native performance core scaffold & UniFFI bridge.
+- `rust/core` — experimental UniFFI bridge crate; client integration pending.
 
 ## Quick start
 ```bash
@@ -66,11 +70,21 @@ auth, rate limits. No handler means fetches return -1.
    the UI thread.
 5. UI state updates are incremental; lists are lazy.
 
+## Platform status
+
+| Platform | Status | Constraint |
+| --- | --- | --- |
+| Linux / Windows / macOS | First Wasmtime JIT targets | Build per target architecture |
+| Android | In progress | Validate NDK, ABI and Wasmtime build configuration |
+| iOS | In progress | Validate Pulley backend, static library and signing |
+| Web | Design validation | Browser plugin runtime and host bridge are not connected end to end |
+| Docker | Server-host deployment | Inherits base image architecture and system dependencies |
+
 ## Roadmap
 - [x] Kernel: lifecycle, sandbox, capabilities, event bus, services
 - [x] `.ppkg` package format with integrity checks
 - [x] UI declaration protocol + miuix renderer plugin (client shell)
-- [x] Kernel wired into native core via UniFFI (Kotlin bridge interface ready)
+- [x] Experimental UniFFI bridge crate (generated bindings and client integration pending)
 - [x] Plugin signing (Ed25519, trusted publisher keys)
 - [x] Hot upgrade with rollback; dependency-ordered enable/disable-all
 - [x] Server host (HTTP + Docker) + C FFI for .NET/Go/Swift embedding

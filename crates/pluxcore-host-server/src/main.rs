@@ -14,8 +14,13 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use pluxcore_kernel::Kernel;
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> std::io::Result<()> {
     let addr = std::env::var("PLUXCORE_ADDR").unwrap_or_else(|_| "127.0.0.1:7788".into());
@@ -35,6 +40,8 @@ fn main() -> std::io::Result<()> {
         let kernel = Arc::clone(&kernel);
         std::thread::spawn(move || {
             if let Ok(mut stream) = stream {
+                let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
                 handle(&kernel, &mut stream);
             }
         });
@@ -75,41 +82,98 @@ fn handle(kernel: &Arc<Mutex<Kernel>>, stream: &mut std::net::TcpStream) {
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = find(&buf, b"\r\n\r\n") {
-                    break pos + 4;
+                    let end = pos + 4;
+                    if end <= MAX_HEADER_BYTES {
+                        break end;
+                    }
                 }
-                if buf.len() > 1_048_576 {
+                if buf.len() > MAX_HEADER_BYTES {
+                    write_response(
+                        stream,
+                        "431 Request Header Fields Too Large",
+                        &error_json("request header exceeds the configured limit"),
+                    );
                     return;
                 }
             }
         }
     };
-    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-    let mut parts = head.split_whitespace();
-    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
-    let content_length: usize = head
-        .lines()
-        .find_map(|l| {
-            l.to_lowercase()
-                .strip_prefix("content-length:")
-                .map(str::to_owned)
-        })
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0);
+    let (method, path, content_length) = match parse_request_head(&buf[..header_end]) {
+        Ok(parsed) => parsed,
+        Err(status) => {
+            write_response(stream, status, &error_json(status));
+            return;
+        }
+    };
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_length {
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => {
+                write_response(
+                    stream,
+                    "400 Bad Request",
+                    &error_json("incomplete request body"),
+                );
+                return;
+            }
             Ok(n) => body.extend_from_slice(&chunk[..n]),
         }
     }
     body.truncate(content_length);
 
     let (status, payload) = route(kernel, method, path, &body);
+    write_response(stream, status, &payload);
+}
+
+fn write_response(stream: &mut std::net::TcpStream, status: &str, payload: &str) {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
     let _ = stream.write_all(response.as_bytes());
+}
+
+fn parse_request_head(head: &[u8]) -> Result<(&str, &str, usize), &'static str> {
+    let head = std::str::from_utf8(head).map_err(|_| "400 Bad Request")?;
+    let mut lines = head.split("\r\n");
+    let mut request = lines.next().ok_or("400 Bad Request")?.split(' ');
+    let method = request
+        .next()
+        .filter(|part| !part.is_empty())
+        .ok_or("400 Bad Request")?;
+    let path = request
+        .next()
+        .filter(|part| part.starts_with('/'))
+        .ok_or("400 Bad Request")?;
+    match (request.next(), request.next()) {
+        (Some("HTTP/1.0" | "HTTP/1.1"), None) => {}
+        _ => return Err("400 Bad Request"),
+    }
+
+    let mut content_length = None;
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let (name, value) = line.split_once(':').ok_or("400 Bad Request")?;
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("501 Not Implemented");
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err("400 Bad Request");
+            }
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("400 Bad Request");
+            }
+            let length = value
+                .parse::<usize>()
+                .map_err(|_| "413 Payload Too Large")?;
+            if length > MAX_BODY_BYTES {
+                return Err("413 Payload Too Large");
+            }
+            content_length = Some(length);
+        }
+    }
+    Ok((method, path, content_length.unwrap_or(0)))
 }
 
 fn route(
@@ -176,9 +240,38 @@ fn respond(result: Result<(), pluxcore_kernel::KernelError>) -> (&'static str, S
 }
 
 fn error_json(message: &str) -> String {
-    format!("{{\"error\":\"{}\"}}", message.replace('"', "'"))
+    serde_json::json!({"error": message}).to_string()
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_request_head;
+
+    #[test]
+    fn parses_bounded_content_length() {
+        assert_eq!(
+            parse_request_head(b"POST /plugins/install HTTP/1.1\r\nContent-Length: 12\r\n\r\n"),
+            Ok(("POST", "/plugins/install", 12))
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_oversized_bodies() {
+        assert_eq!(
+            parse_request_head(b"POST / HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 2\r\n\r\n"),
+            Err("400 Bad Request")
+        );
+        assert_eq!(
+            parse_request_head(b"POST / HTTP/1.1\r\nContent-Length: 8388609\r\n\r\n"),
+            Err("413 Payload Too Large")
+        );
+        assert_eq!(
+            parse_request_head(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            Err("501 Not Implemented")
+        );
+    }
 }

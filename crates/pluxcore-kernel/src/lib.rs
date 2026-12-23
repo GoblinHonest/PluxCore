@@ -107,6 +107,10 @@ pub struct Limits {
     pub fuel_per_call: u64,
     /// Maximum linear memory per plugin, in bytes.
     pub memory_bytes: usize,
+    /// Maximum URL size accepted by `net_fetch`.
+    pub net_url_bytes: usize,
+    /// Maximum response body size materialized from the host handler.
+    pub net_response_bytes: usize,
 }
 
 impl Default for Limits {
@@ -114,6 +118,8 @@ impl Default for Limits {
         Self {
             fuel_per_call: 10_000_000,
             memory_bytes: 64 * 1024 * 1024,
+            net_url_bytes: 8 * 1024,
+            net_response_bytes: 1024 * 1024,
         }
     }
 }
@@ -181,6 +187,8 @@ pub trait NativePlugin: Send {
 /// storage and the host notification queue it may post to.
 struct StoreData {
     limits: StoreLimits,
+    net_url_bytes: usize,
+    net_response_bytes: usize,
     storage: Arc<Mutex<HashMap<i64, i64>>>,
     notifications: Arc<Mutex<Vec<(String, i64)>>>,
     plugin_id: String,
@@ -267,6 +275,9 @@ fn net_fetch(
     ) else {
         return -3;
     };
+    if url_len > caller.data().net_url_bytes {
+        return -4;
+    }
     let mut url_bytes = vec![0u8; url_len];
     if memory.read(&caller, url_start, &mut url_bytes).is_err() {
         return -3;
@@ -277,6 +288,9 @@ fn net_fetch(
     let Ok(body) = handler(url) else {
         return -2;
     };
+    if body.len() > caller.data().net_response_bytes {
+        return -5;
+    }
     let write_len = body.len().min(out_cap);
     if memory
         .write(&mut caller, out_start, &body[..write_len])
@@ -649,6 +663,8 @@ impl Kernel {
             &self.engine,
             StoreData {
                 limits,
+                net_url_bytes: self.limits.net_url_bytes,
+                net_response_bytes: self.limits.net_response_bytes,
                 storage,
                 notifications: Arc::clone(&self.notifications),
                 plugin_id: id.into(),
@@ -656,7 +672,10 @@ impl Kernel {
             },
         );
         store.limiter(|data| &mut data.limits);
-        let _ = store.set_fuel(self.limits.fuel_per_call);
+        store.set_fuel(self.limits.fuel_per_call).map_err(|e| KernelError::Runtime {
+            id: id.into(),
+            message: format!("failed to set fuel: {e}"),
+        })?;
         let mut linker = Linker::new(&self.engine);
         if let Err(e) = link_host_functions(&mut linker, &declared, &self.granted) {
             if let Some(plugin) = self.plugins.get_mut(id) {
@@ -1059,7 +1078,10 @@ impl Kernel {
             id: id.into(),
             message: e.to_string(),
         };
-        let _ = store.set_fuel(fuel);
+        store.set_fuel(fuel).map_err(|e| KernelError::Runtime {
+            id: id.into(),
+            message: format!("failed to set fuel: {e}"),
+        })?;
         let ptr = instance
             .get_typed_func::<(), i32>(&mut *store, "ui_ptr")
             .map_err(runtime)?
@@ -1158,7 +1180,10 @@ impl Kernel {
         }
         let func = plugin.funcs[export].clone();
         let store = plugin.store.as_mut().ok_or_else(bad_state)?;
-        let _ = store.set_fuel(self.limits.fuel_per_call);
+        store.set_fuel(self.limits.fuel_per_call).map_err(|e| KernelError::Runtime {
+            id: id.into(),
+            message: format!("failed to set fuel: {e}"),
+        })?;
         func.call(&mut *store, arg)
             .map_err(|e| KernelError::Runtime {
                 id: id.into(),
@@ -1217,7 +1242,10 @@ impl Kernel {
         }
         let func = plugin.funcs[export].clone();
         let store = plugin.store.as_mut().ok_or_else(bad_state)?;
-        let _ = store.set_fuel(self.limits.fuel_per_call);
+        store.set_fuel(self.limits.fuel_per_call).map_err(|e| KernelError::Runtime {
+            id: id.into(),
+            message: format!("failed to set fuel: {e}"),
+        })?;
         let mut out = Vec::with_capacity(args.len());
         for arg in args {
             out.push(

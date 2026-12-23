@@ -1,10 +1,12 @@
 # PluxCore Architecture
 
-**Everything is a plugin, including the UI, everywhere.**
+**A plugin microkernel, adapted to each host platform.**
 
-PluxCore is only the core: a general-purpose plugin microkernel usable
-on client and server. It contains no business logic, no UI and no
-network stack. Those are plugins and hosts.
+PluxCore is a general-purpose plugin microkernel. Wasm packages are
+reusable across platforms; actual support depends on the Wasmtime
+backend, target architecture and host integration. Desktop and server
+are first validation targets. Android, iOS and Web remain experimental
+until their full build and host paths pass end-to-end validation.
 
 ## Layers
 
@@ -14,6 +16,10 @@ network stack. Those are plugins and hosts.
 | `pluxcore-kernel` | Microkernel: Wasm loading (Wasmtime), lifecycle, sandbox limits, capability guard, event bus, service registry. |
 
 Dependency direction is one-way: plugins → abstractions ← kernel ← host.
+
+`rust/core` is an experimental UniFFI bridge crate, not a second kernel.
+Generated bindings and `composeApp` integration are unfinished. The
+`crates/` workspace is the canonical Rust build entry point.
 
 ## Kernel duties (exactly five)
 
@@ -42,7 +48,13 @@ Dependency direction is one-way: plugins → abstractions ← kernel ← host.
    | `pluxcore.storage_get` | `(i64) -> i64` | `storage` | Read the plugin's isolated key-value storage; missing keys read as 0 |
    | `pluxcore.storage_set` | `(i64, i64) -> ()` | `storage` | Write the plugin's isolated key-value storage |
    | `pluxcore.notify` | `(i64) -> ()` | `notify` | Post a notification code to the host queue |
-   | `pluxcore.net_fetch` | `(i32,i32,i32,i32) -> i32` | `network` | Fetch a URL via the host-injected handler into plugin memory |
+    | `pluxcore.net_fetch` | `(i32,i32,i32,i32) -> i32` | `network` | Fetch a URL via the host-injected handler into plugin memory |
+
+    `net_fetch` defaults to an 8 KiB URL limit and a 1 MiB response-body
+    limit, configurable through `Limits`. Return code `-4` means URL too
+    large; `-5` means the handler returned an oversized body. The kernel
+    bounds copied data, while handlers must also enforce network policy,
+    connect/read timeouts and upstream response limits.
 
    The instance and store live for the plugin's whole active life
    (calls reuse them), so linked host functions stay callable.
@@ -59,8 +71,9 @@ Dependency direction is one-way: plugins → abstractions ← kernel ← host.
 
 ## Plugin forms
 
-- **Wasm plugin** (primary): sandboxed, hot install/uninstall, one
-  package for Android / iOS / desktop / Web / server / Docker. Any
+- **Wasm plugin** (primary): sandboxed, hot install/uninstall, reusable
+  package format. Desktop and server are first validation targets;
+  Android / iOS / Web need platform-specific end-to-end validation. Any
   language that compiles to Wasm (Rust, Go, C, .NET, JS/TS).
 - **Native plugin**: compile-time linked, for extreme performance or
   hardware access (e.g. the miuix renderer). No hot update.
@@ -78,6 +91,10 @@ or omitted entirely on the server, where declarations become APIs.
   top-performance foundation (Rust + Wasm JIT + on-demand loading).
 - Wasm plugins never get system capabilities (files, processes,
   hardware); those belong to native plugins and hosts.
+- Native code runs in the host trust domain and does not inherit Wasm
+  sandbox guarantees. Fuel bounds each Wasm call; hosts still govern
+  lock contention, thread counts, event queues, native execution time
+  and network-handler resources.
 - Marketplace, storage, config, telemetry are not kernel duties;
   they belong to hosts or official plugins.
 
