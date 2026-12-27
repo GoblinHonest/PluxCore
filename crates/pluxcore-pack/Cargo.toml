@@ -1,0 +1,17 @@
+[package]
+name = "pluxcore-pack"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pack a PluxCore plugin: manifest.json + .wasm -> .ppkg, optionally Ed25519-signed."
+
+[dependencies]
+pluxcore-abstractions = { path = "../pluxcore-abstractions" }
+pluxcore-kernel = { path = "../pluxcore-kernel" }
+serde_json = "1"
+ed25519-dalek = "3"
+getrandom = "0.4"
+
+[lints.clippy]
+all = "deny"
+pedantic = "warn"

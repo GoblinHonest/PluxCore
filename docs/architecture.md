@@ -31,7 +31,12 @@ Generated bindings and `composeApp` integration are unfinished. The
    touching the old one and rolls back if the new version cannot
    start; `enable_all` reports missing dependencies and cycles
    instead of silently leaving plugins unstarted.
-3. **Sandbox** — Wasmtime with fuel (CPU) and memory limits per plugin;
+3. **Sandbox** — Wasmtime with CPU and memory limits per plugin.
+   CPU is fuel-metered by default (precise, deterministic);
+   `Kernel::with_epoch_deadline` switches to epoch interruption
+   (1 ms host ticker, wall-clock deadline per call) for hosts that
+   prefer lower metering overhead on compute-heavy plugins over
+   exact instruction budgets;
    exhaustion traps the call, never the host.
 4. **Capabilities** — declared in the manifest, granted by the host;
    undeclared or ungranted means denied. Enforcement is at link time:
@@ -46,15 +51,16 @@ Generated bindings and `composeApp` integration are unfinished. The
    | `pluxcore.clock` | `() -> i64` | `clock` | Wall-clock milliseconds since the Unix epoch (UTC), saturating at the `i64` bounds |
    | `pluxcore.random` | `() -> i64` | `random` | 64 bits from the host OS entropy source (`getrandom`; std has no entropy API), reinterpreted as signed; entropy failure traps the call, not the host |
    | `pluxcore.storage_get` | `(i64) -> i64` | `storage` | Read the plugin's isolated key-value storage; missing keys read as 0 |
-   | `pluxcore.storage_set` | `(i64, i64) -> ()` | `storage` | Write the plugin's isolated key-value storage |
-   | `pluxcore.notify` | `(i64) -> ()` | `notify` | Post a notification code to the host queue |
-    | `pluxcore.net_fetch` | `(i32,i32,i32,i32) -> i32` | `network` | Fetch a URL via the host-injected handler into plugin memory |
+   | `pluxcore.storage_set` | `(i64, i64) -> ()` | `storage` | Write the plugin's isolated key-value storage (capped keys, default 4096) |
+   | `pluxcore.notify` | `(i64) -> ()` | `notify` | Post a notification code to the host queue (capped queue, default 1024) |
+   | `pluxcore.net_fetch` | `(i32,i32,i32,i32) -> i32` | `network` | Fetch a URL via the host-injected handler into plugin memory |
 
-    `net_fetch` defaults to an 8 KiB URL limit and a 1 MiB response-body
-    limit, configurable through `Limits`. Return code `-4` means URL too
-    large; `-5` means the handler returned an oversized body. The kernel
-    bounds copied data, while handlers must also enforce network policy,
-    connect/read timeouts and upstream response limits.
+   `net_fetch` defaults to an 8 KiB URL limit and a 1 MiB response-body
+   limit, configurable through `Limits`. Return code `-3` means a memory
+   range was out of bounds (rejected before the handler runs), `-4`
+   means URL too large, and `-5` means the handler returned an oversized
+   body. The kernel bounds copied data, while handlers must also enforce
+   network policy, connect/read timeouts and upstream response limits.
 
    The instance and store live for the plugin's whole active life
    (calls reuse them), so linked host functions stay callable.

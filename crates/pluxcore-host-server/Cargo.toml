@@ -6,6 +6,7 @@ license = "MIT"
 description = "PluxCore server host: embed the kernel, hot-install .ppkg plugins over HTTP, Docker-ready."
 
 [dependencies]
+pluxcore-abstractions = { path = "../pluxcore-abstractions" }
 pluxcore-kernel = { path = "../pluxcore-kernel" }
 serde_json = "1"
 

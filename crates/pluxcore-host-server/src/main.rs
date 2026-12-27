@@ -16,7 +16,10 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pluxcore_kernel::Kernel;
+use std::collections::HashSet;
+
+use pluxcore_abstractions::Capability;
+use pluxcore_kernel::{Kernel, Limits};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -24,9 +27,18 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> std::io::Result<()> {
     let addr = std::env::var("PLUXCORE_ADDR").unwrap_or_else(|_| "127.0.0.1:7788".into());
+    // Grant the safe capabilities by default; network stays off
+    // until the host injects a fetch handler with its own policy.
+    let granted = HashSet::from([
+        Capability::Clock,
+        Capability::Random,
+        Capability::Storage,
+        Capability::Notify,
+    ]);
     let kernel = match std::env::var("PLUXCORE_CACHE_DIR") {
-        Ok(dir) => Kernel::with_aot_cache(&dir).expect("kernel must start"),
-        Err(_) => Kernel::new().expect("kernel must start"),
+        Ok(dir) => Kernel::with_grants_and_aot_cache(granted, Limits::default(), &dir)
+            .expect("kernel must start"),
+        Err(_) => Kernel::with_grants(granted, Limits::default()).expect("kernel must start"),
     };
     let kernel = Arc::new(Mutex::new(kernel));
 
@@ -262,7 +274,9 @@ mod tests {
     #[test]
     fn rejects_ambiguous_or_oversized_bodies() {
         assert_eq!(
-            parse_request_head(b"POST / HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 2\r\n\r\n"),
+            parse_request_head(
+                b"POST / HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 2\r\n\r\n"
+            ),
             Err("400 Bad Request")
         );
         assert_eq!(

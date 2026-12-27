@@ -476,6 +476,46 @@ fn storage_is_isolated_persistent_and_notify_drains() {
 }
 
 #[test]
+fn storage_and_notification_caps_bound_host_memory() {
+    // A plugin must not grow host memory outside its linear-memory
+    // limit: new storage keys past the cap are ignored (existing
+    // keys still update) and notifications past the cap are dropped.
+    let granted = HashSet::from([Capability::Storage, Capability::Notify]);
+    let limits = Limits {
+        storage_entries: 2,
+        notifications_queued: 2,
+        ..Limits::default()
+    };
+    let mut kernel = Kernel::with_grants(granted, limits).unwrap();
+    let mut m = manifest("acme.spammy");
+    m.capabilities = vec![Capability::Storage, Capability::Notify];
+    kernel.install(m, STORAGE_WAT.as_bytes()).unwrap();
+    kernel.enable("acme.spammy").unwrap();
+    assert_eq!(kernel.call_i64("acme.spammy", "bump", 1).unwrap(), 1);
+    assert_eq!(kernel.call_i64("acme.spammy", "bump", 2).unwrap(), 1);
+    // Key 3 is past the cap: never stored, so it reads back as 0
+    // and bumps to 1 every time.
+    assert_eq!(kernel.call_i64("acme.spammy", "bump", 3).unwrap(), 1);
+    assert_eq!(kernel.call_i64("acme.spammy", "bump", 3).unwrap(), 1);
+    // Updating an existing key still works at the cap.
+    assert_eq!(kernel.call_i64("acme.spammy", "bump", 1).unwrap(), 2);
+    // Only the first two notifications were queued; the rest dropped.
+    assert_eq!(
+        kernel.drain_notifications(),
+        vec![
+            ("acme.spammy".to_string(), 1),
+            ("acme.spammy".to_string(), 1),
+        ]
+    );
+    // After draining, posting works again.
+    assert_eq!(kernel.call_i64("acme.spammy", "bump", 1).unwrap(), 3);
+    assert_eq!(
+        kernel.drain_notifications(),
+        vec![("acme.spammy".to_string(), 3)]
+    );
+}
+
+#[test]
 fn undeclared_storage_import_fails_enable() {
     let granted = HashSet::from([Capability::Storage, Capability::Notify]);
     let mut kernel = Kernel::with_grants(granted, Limits::default()).unwrap();
@@ -501,7 +541,13 @@ const NET_WAT: &str = r#"
     (i64.extend_i32_s
       (call $fetch (i32.const 0) (i32.const 24) (i32.const 100) (i32.const 64))))
   (func (export "byte_at") (param i64) (result i64)
-    (i64.load8_u (i32.wrap_i64 (local.get 0)))))
+    (i64.load8_u (i32.wrap_i64 (local.get 0))))
+  (func (export "huge_url") (param i64) (result i64)
+    (i64.extend_i32_s
+      (call $fetch (i32.const 0) (i32.const 2147483647) (i32.const 100) (i32.const 64))))
+  (func (export "bad_out") (param i64) (result i64)
+    (i64.extend_i32_s
+      (call $fetch (i32.const 0) (i32.const 24) (i32.const 65530) (i32.const 64)))))
 "#;
 
 #[test]
@@ -566,6 +612,34 @@ fn net_fetch_rejects_oversized_url_and_response() {
         kernel.call_i64("acme.response-limits", "go", 0).unwrap(),
         -5
     );
+}
+
+#[test]
+fn net_fetch_rejects_out_of_bounds_ranges_without_calling_handler() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let granted = HashSet::from([Capability::Network]);
+    let mut kernel = Kernel::with_grants(granted, Limits::default()).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = Arc::clone(&calls);
+    kernel.set_net_handler(Arc::new(move |_url: &str| {
+        handler_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(b"hello".to_vec())
+    }));
+    let mut m = manifest("acme.fetcher");
+    m.capabilities = vec![Capability::Network];
+    kernel.install(m, NET_WAT.as_bytes()).unwrap();
+    kernel.enable("acme.fetcher").unwrap();
+    // A bogus url_len must not force a huge host allocation, and a
+    // bad output range must not trigger the handler's side effects:
+    // both are -3 (bad memory) with the handler never invoked.
+    assert_eq!(kernel.call_i64("acme.fetcher", "huge_url", 0).unwrap(), -3);
+    assert_eq!(kernel.call_i64("acme.fetcher", "bad_out", 0).unwrap(), -3);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // The plugin is unharmed and a well-formed fetch still works.
+    assert_eq!(kernel.state("acme.fetcher"), Some(PluginState::Active));
+    assert_eq!(kernel.call_i64("acme.fetcher", "go", 0).unwrap(), 5);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -717,4 +791,76 @@ fn aot_cache_survives_kernel_restart() {
         assert_eq!(kernel.call_i64("acme.greeter", "double", 21).unwrap(), 42);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn epoch_deadline_stops_runaway_and_kernel_survives() {
+    let mut kernel = Kernel::with_epoch_deadline(
+        HashSet::new(),
+        Limits::default(),
+        std::time::Duration::from_millis(50),
+    )
+    .unwrap();
+    kernel
+        .install(manifest("acme.loop"), LOOP_WAT.as_bytes())
+        .unwrap();
+    kernel.enable("acme.loop").unwrap();
+    let start = std::time::Instant::now();
+    assert!(kernel.call_i64("acme.loop", "spin", 0).is_err());
+    // Stopped near the deadline, not instantly and not never.
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    // Normal plugins still work in epoch mode, repeatedly: each call
+    // re-arms its own deadline.
+    kernel
+        .install(manifest("acme.greeter"), GREETER_WAT.as_bytes())
+        .unwrap();
+    kernel.enable("acme.greeter").unwrap();
+    for i in 0..100 {
+        assert_eq!(kernel.call_i64("acme.greeter", "double", i).unwrap(), i * 2);
+    }
+    let out = kernel
+        .call_i64_batch("acme.greeter", "double", &[1, 2, 3])
+        .unwrap();
+    assert_eq!(out, vec![2, 4, 6]);
+}
+
+#[test]
+fn module_cache_is_bounded_and_evicted_plugins_still_work() {
+    let limits = Limits {
+        module_cache_entries: 2,
+        ..Limits::default()
+    };
+    let mut kernel = Kernel::with_grants(HashSet::new(), limits).unwrap();
+    // Three distinct modules through a cache that holds two.
+    for (id, factor) in [("acme.a", 2), ("acme.b", 3), ("acme.c", 4)] {
+        let wat = format!(
+            "(module (func (export \"mul\") (param i64) (result i64) \
+             local.get 0 i64.const {factor} i64.mul))"
+        );
+        kernel.install(manifest(id), wat.as_bytes()).unwrap();
+        assert!(kernel.module_cache_len() <= 2);
+    }
+    assert_eq!(kernel.module_cache_len(), 2);
+    // The evicted first plugin still holds its module and runs.
+    kernel.enable("acme.a").unwrap();
+    assert_eq!(kernel.call_i64("acme.a", "mul", 21).unwrap(), 42);
+    // Reinstalling evicted bytes recompiles and stays within cap.
+    kernel.uninstall("acme.a").unwrap();
+    let wat = "(module (func (export \"mul\") (param i64) (result i64) \
+               local.get 0 i64.const 2 i64.mul))";
+    kernel.install(manifest("acme.a"), wat.as_bytes()).unwrap();
+    assert_eq!(kernel.module_cache_len(), 2);
+    kernel.enable("acme.a").unwrap();
+    assert_eq!(kernel.call_i64("acme.a", "mul", 21).unwrap(), 42);
+
+    // A zero cap disables caching entirely.
+    let limits = Limits {
+        module_cache_entries: 0,
+        ..Limits::default()
+    };
+    let mut kernel = Kernel::with_grants(HashSet::new(), limits).unwrap();
+    kernel
+        .install(manifest("acme.greeter"), GREETER_WAT.as_bytes())
+        .unwrap();
+    assert_eq!(kernel.module_cache_len(), 0);
 }

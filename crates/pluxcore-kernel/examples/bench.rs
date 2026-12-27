@@ -11,12 +11,28 @@
 use std::time::Instant;
 
 use pluxcore_abstractions::{MANIFEST_SCHEMA, Manifest};
-use pluxcore_kernel::Kernel;
+use pluxcore_kernel::{Kernel, Limits};
 
 const WAT: &str = r#"
 (module
   (func (export "double") (param i64) (result i64)
     (i64.mul (local.get 0) (i64.const 2))))
+"#;
+
+/// Compute-heavy plugin: 10k-iteration loop per call. This is where
+/// fuel metering (per-instruction checks) vs epoch interruption
+/// (deadline checks) actually diverge.
+const LOOP_WAT: &str = r#"
+(module
+  (func (export "sum") (param i64) (result i64)
+    (local $i i64) (local $acc i64)
+    (block $done
+      (loop $l
+        (br_if $done (i64.ge_s (local.get $i) (i64.const 10000)))
+        (local.set $acc (i64.add (local.get $acc) (local.get $i)))
+        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+        (br $l)))
+    (i64.add (local.get $acc) (local.get 0))))
 "#;
 
 fn manifest(id: &str) -> Manifest {
@@ -39,6 +55,45 @@ fn report(name: &str, micros: f64, budget_micros: f64) -> bool {
         if ok { "OK" } else { "OVER BUDGET" }
     );
     ok
+}
+
+/// Compute-heavy calls under fuel vs epoch, same plugin, same calls.
+fn bench_compute_modes() -> bool {
+    let calls = 2_000i64;
+    let mut fuel = Kernel::new().expect("fuel kernel");
+    fuel.install(manifest("bench.loop"), LOOP_WAT.as_bytes())
+        .expect("install");
+    fuel.enable("bench.loop").expect("enable");
+    let start = Instant::now();
+    let mut acc = 0i64;
+    for i in 0..calls {
+        acc += fuel.call_i64("bench.loop", "sum", i).expect("call");
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let fuel_us = start.elapsed().as_secs_f64() * 1e6 / calls as f64;
+    std::hint::black_box(acc);
+
+    let mut epoch = Kernel::with_epoch_deadline(
+        std::collections::HashSet::new(),
+        Limits::default(),
+        std::time::Duration::from_secs(10),
+    )
+    .expect("epoch kernel");
+    epoch
+        .install(manifest("bench.loop"), LOOP_WAT.as_bytes())
+        .expect("install");
+    epoch.enable("bench.loop").expect("enable");
+    let start = Instant::now();
+    let mut acc = 0i64;
+    for i in 0..calls {
+        acc += epoch.call_i64("bench.loop", "sum", i).expect("call");
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let epoch_us = start.elapsed().as_secs_f64() * 1e6 / calls as f64;
+    std::hint::black_box(acc);
+
+    let ok = report("compute_fuel_avg", fuel_us, 500.0);
+    ok & report("compute_epoch_avg", epoch_us, 500.0)
 }
 
 fn main() {
@@ -95,6 +150,8 @@ fn main() {
     let per_call = start.elapsed().as_secs_f64() * 1e6 / calls as f64;
     std::hint::black_box(out);
     all_ok &= report("call_i64_batch_avg", per_call, 5.0);
+
+    all_ok &= bench_compute_modes();
 
     // Hot install of 50 plugins (compile each).
     let start = Instant::now();

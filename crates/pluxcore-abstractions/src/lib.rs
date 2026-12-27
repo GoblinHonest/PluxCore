@@ -38,20 +38,26 @@ pub const HOST_RANDOM: &str = "random";
 pub const HOST_STORAGE_GET: &str = "storage_get";
 
 /// `pluxcore.storage_set(key: i64, value: i64)`: write this plugin's
-/// own isolated key-value storage. Needs [`Capability::Storage`].
+/// own isolated key-value storage. The kernel caps entries per
+/// plugin (`Limits::storage_entries`, default 4096): a new key past
+/// the cap is ignored, updating an existing key always works.
+/// Needs [`Capability::Storage`].
 pub const HOST_STORAGE_SET: &str = "storage_set";
 
 /// `pluxcore.notify(code: i64)`: post a notification code to the host.
-/// Needs [`Capability::Notify`].
+/// The kernel caps the queued codes (`Limits::notifications_queued`,
+/// default 1024): posting past the cap drops the new code until the
+/// host drains the queue. Needs [`Capability::Notify`].
 pub const HOST_NOTIFY: &str = "notify";
 
 /// `pluxcore.net_fetch(url_ptr, url_len, out_ptr, out_cap) -> i32`:
 /// fetch a URL through the host-injected handler. The plugin exports
 /// `memory`; the URL is read from it and the response body written
 /// back, truncated to `out_cap`. Returns bytes written, or a
-/// negative code: -1 no handler, -2 handler error, -3 bad memory,
-/// -4 URL exceeds the configured limit, -5 response exceeds the
-/// configured limit.
+/// negative code: -1 no handler, -2 handler error, -3 bad memory
+/// (either range outside the plugin's memory; rejected before the
+/// handler runs), -4 URL exceeds the configured limit, -5 response
+/// exceeds the configured limit.
 /// The kernel itself never touches the network — the host handler
 /// owns policy (allowlists, auth, rate limits). Needs
 /// [`Capability::Network`].

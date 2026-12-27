@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["pluxcore-abstractions", "pluxcore-kernel", "pluxcore-ffi", "pluxcore-host-server"]
+members = ["pluxcore-abstractions", "pluxcore-kernel", "pluxcore-ffi", "pluxcore-host-server", "pluxcore-pack"]
 
 [profile.release]
 lto = "fat"

@@ -24,10 +24,12 @@
 pub mod package;
 pub mod signing;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pluxcore_abstractions::{
     Capability, Event, HOST_CLOCK, HOST_MODULE, HOST_NET_FETCH, HOST_NOTIFY, HOST_RANDOM,
@@ -111,6 +113,24 @@ pub struct Limits {
     pub net_url_bytes: usize,
     /// Maximum response body size materialized from the host handler.
     pub net_response_bytes: usize,
+    /// Maximum entries in one plugin's isolated storage. Writing a
+    /// new key past the cap is ignored (the ABI returns nothing);
+    /// updating an existing key always works. Without a cap a
+    /// plugin could grow host memory without bound, outside its
+    /// linear-memory limit, one `storage_set` at a time.
+    pub storage_entries: usize,
+    /// Maximum notification codes queued for the host. Posting past
+    /// the cap drops the new code; the host drains with
+    /// [`Kernel::drain_notifications`]. Without a cap a plugin
+    /// could grow the host queue without bound.
+    pub notifications_queued: usize,
+    /// Maximum compiled modules kept in the in-memory module cache.
+    /// Eviction is FIFO; an evicted module is simply recompiled on
+    /// its next install or upgrade, and plugins already holding it
+    /// are unaffected. `0` disables the cache. Without a cap,
+    /// installing and uninstalling many distinct plugins would keep
+    /// every compiled module in host memory for the kernel's life.
+    pub module_cache_entries: usize,
 }
 
 impl Default for Limits {
@@ -120,7 +140,43 @@ impl Default for Limits {
             memory_bytes: 64 * 1024 * 1024,
             net_url_bytes: 8 * 1024,
             net_response_bytes: 1024 * 1024,
+            storage_entries: 4096,
+            notifications_queued: 1024,
+            module_cache_entries: 128,
         }
+    }
+}
+
+/// How plugin CPU time is bounded. Fuel (the default) meters every
+/// instruction: precise, deterministic, and paid for on every call.
+/// Epoch interruption instead checks a deadline the host advances on
+/// a timer thread: cheaper per call, but a runaway plugin is stopped
+/// at tick granularity, not instruction granularity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CpuMode {
+    Fuel,
+    Epoch { ticks_per_call: u64 },
+}
+
+/// Arm the CPU bound for one kernel entry (call, batch, or UI read).
+fn arm_cpu<T>(
+    store: &mut Store<T>,
+    mode: CpuMode,
+    fuel_per_call: u64,
+) -> Result<(), wasmtime::Error> {
+    match mode {
+        CpuMode::Fuel => store.set_fuel(fuel_per_call),
+        CpuMode::Epoch { ticks_per_call } => {
+            store.set_epoch_deadline(ticks_per_call);
+            Ok(())
+        }
+    }
+}
+
+fn fuel_error(id: &str, e: &wasmtime::Error) -> KernelError {
+    KernelError::Runtime {
+        id: id.into(),
+        message: format!("failed to set fuel: {e}"),
     }
 }
 
@@ -191,6 +247,8 @@ struct StoreData {
     net_response_bytes: usize,
     storage: Arc<Mutex<HashMap<i64, i64>>>,
     notifications: Arc<Mutex<Vec<(String, i64)>>>,
+    storage_entries: usize,
+    notifications_queued: usize,
     plugin_id: String,
     net_handler: Option<NetHandler>,
 }
@@ -224,7 +282,10 @@ fn link_host_functions(
             HOST_MODULE,
             HOST_STORAGE_SET,
             |caller: wasmtime::Caller<'_, StoreData>, key: i64, value: i64| {
-                if let Ok(mut map) = caller.data().storage.lock() {
+                let data = caller.data();
+                if let Ok(mut map) = data.storage.lock()
+                    && (map.contains_key(&key) || map.len() < data.storage_entries)
+                {
                     map.insert(key, value);
                 }
             },
@@ -236,7 +297,9 @@ fn link_host_functions(
             HOST_NOTIFY,
             |caller: wasmtime::Caller<'_, StoreData>, code: i64| {
                 let data = caller.data();
-                if let Ok(mut queue) = data.notifications.lock() {
+                if let Ok(mut queue) = data.notifications.lock()
+                    && queue.len() < data.notifications_queued
+                {
                     queue.push((data.plugin_id.clone(), code));
                 }
             },
@@ -251,6 +314,11 @@ fn link_host_functions(
 /// `pluxcore.net_fetch`: read the URL from plugin memory, run the
 /// host handler, write the body back. Negative return codes are
 /// documented on `HOST_NET_FETCH`; this never traps the plugin.
+/// Both memory ranges are validated before anything is allocated
+/// or the handler runs, so a plugin cannot force a huge host
+/// allocation with a bogus `url_len`, nor trigger the handler
+/// (with its side effects) for a fetch whose output buffer is
+/// out of bounds.
 fn net_fetch(
     mut caller: wasmtime::Caller<'_, StoreData>,
     url_ptr: i32,
@@ -275,6 +343,12 @@ fn net_fetch(
     ) else {
         return -3;
     };
+    let memory_len = memory.data_size(&caller);
+    let in_bounds =
+        |start: usize, len: usize| start.checked_add(len).is_some_and(|end| end <= memory_len);
+    if !in_bounds(url_start, url_len) || !in_bounds(out_start, out_cap) {
+        return -3;
+    }
     if url_len > caller.data().net_url_bytes {
         return -4;
     }
@@ -368,8 +442,26 @@ pub struct Kernel {
     /// Registered native plugins by id.
     natives: HashMap<String, Box<dyn NativePlugin>>,
     /// Compiled-module cache keyed by SHA-256 of the Wasm bytes:
-    /// installing the same plugin twice (or many copies) compiles once.
+    /// installing the same plugin twice (or many copies) compiles
+    /// once. Bounded by `Limits::module_cache_entries` with FIFO
+    /// eviction tracked in `module_cache_order`.
     module_cache: HashMap<[u8; 32], Module>,
+    module_cache_order: VecDeque<[u8; 32]>,
+    cpu_mode: CpuMode,
+    /// Epoch ticker thread (epoch mode only) and its stop flag.
+    epoch_stop: Option<Arc<AtomicBool>>,
+    epoch_ticker: Option<JoinHandle<()>>,
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.epoch_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(ticker) = self.epoch_ticker.take() {
+            let _ = ticker.join();
+        }
+    }
 }
 
 impl Kernel {
@@ -386,7 +478,7 @@ impl Kernel {
     /// # Errors
     /// Returns an error if the Wasm engine cannot be created.
     pub fn with_grants(granted: HashSet<Capability>, limits: Limits) -> Result<Self, KernelError> {
-        Self::build(granted, limits, false, None)
+        Self::build(granted, limits, false, None, CpuMode::Fuel)
     }
 
     /// Create a kernel with an on-disk AOT compilation cache at `dir`.
@@ -411,6 +503,7 @@ impl Kernel {
             Limits::default(),
             false,
             Some(dir.as_ref().to_path_buf()),
+            CpuMode::Fuel,
         )
     }
 
@@ -425,7 +518,13 @@ impl Kernel {
         limits: Limits,
         dir: impl AsRef<Path>,
     ) -> Result<Self, KernelError> {
-        Self::build(granted, limits, false, Some(dir.as_ref().to_path_buf()))
+        Self::build(
+            granted,
+            limits,
+            false,
+            Some(dir.as_ref().to_path_buf()),
+            CpuMode::Fuel,
+        )
     }
 
     /// Create a kernel on the Pulley interpreter instead of the JIT.
@@ -436,7 +535,43 @@ impl Kernel {
     /// # Errors
     /// Returns an error if the Wasm engine cannot be created.
     pub fn interpreter() -> Result<Self, KernelError> {
-        Self::build(HashSet::new(), Limits::default(), true, None)
+        Self::build(HashSet::new(), Limits::default(), true, None, CpuMode::Fuel)
+    }
+
+    /// Create a kernel bounding plugin CPU by wall-clock deadline
+    /// instead of fuel metering: each kernel entry (call, batch, UI
+    /// read) gets `deadline` of execution, enforced by epoch
+    /// interruption at 1 ms tick granularity from a host timer thread
+    /// the kernel owns and stops on drop.
+    ///
+    /// This is the performance option: no per-instruction metering
+    /// on the call hot path. The trade-off is precision — a runaway
+    /// plugin is stopped within about a tick of the deadline, not at
+    /// an exact instruction budget, and the budget is time, not work,
+    /// so it varies with host speed. Fuel (the default) stays the
+    /// right choice when deterministic limits matter more than call
+    /// overhead. `limits.fuel_per_call` is ignored in this mode;
+    /// `limits.memory_bytes` still applies.
+    ///
+    /// # Errors
+    /// Returns an error if the Wasm engine cannot be created.
+    pub fn with_epoch_deadline(
+        granted: HashSet<Capability>,
+        limits: Limits,
+        deadline: Duration,
+    ) -> Result<Self, KernelError> {
+        let ticks = u64::try_from(deadline.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        Self::build(
+            granted,
+            limits,
+            false,
+            None,
+            CpuMode::Epoch {
+                ticks_per_call: ticks,
+            },
+        )
     }
 
     fn build(
@@ -444,6 +579,7 @@ impl Kernel {
         limits: Limits,
         interpreter: bool,
         aot_cache_dir: Option<PathBuf>,
+        cpu_mode: CpuMode,
     ) -> Result<Self, KernelError> {
         let mut config = Config::new();
         if let Some(dir) = aot_cache_dir {
@@ -464,7 +600,14 @@ impl Kernel {
             })?;
             config.cache(Some(cache));
         }
-        config.consume_fuel(true);
+        match cpu_mode {
+            CpuMode::Fuel => {
+                config.consume_fuel(true);
+            }
+            CpuMode::Epoch { .. } => {
+                config.epoch_interruption(true);
+            }
+        }
         // Compile for speed, in parallel: install latency is paid
         // once, call latency is paid forever.
         config.cranelift_opt_level(wasmtime::OptLevel::Speed);
@@ -492,6 +635,21 @@ impl Kernel {
             id: "kernel".into(),
             message: e.to_string(),
         })?;
+        let (epoch_stop, epoch_ticker) = match cpu_mode {
+            CpuMode::Fuel => (None, None),
+            CpuMode::Epoch { .. } => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let flag = Arc::clone(&stop);
+                let ticker_engine = engine.clone();
+                let ticker = std::thread::spawn(move || {
+                    while !flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1));
+                        ticker_engine.increment_epoch();
+                    }
+                });
+                (Some(stop), Some(ticker))
+            }
+        };
         Ok(Self {
             engine,
             limits,
@@ -503,7 +661,50 @@ impl Kernel {
             net_handler: None,
             natives: HashMap::new(),
             module_cache: HashMap::new(),
+            module_cache_order: VecDeque::new(),
+            cpu_mode,
+            epoch_stop,
+            epoch_ticker,
         })
+    }
+
+    /// Compile Wasm bytes, reusing the bounded module cache when the
+    /// same bytes were compiled before. Cache hits do not refresh
+    /// eviction order (FIFO, not LRU): the cache exists to make
+    /// repeat installs cheap, not to guess which modules stay hot.
+    fn compile_cached(&mut self, id: &str, wasm: &[u8]) -> Result<Module, KernelError> {
+        use sha2::Digest;
+        let cap = self.limits.module_cache_entries;
+        let key: [u8; 32] = sha2::Sha256::digest(wasm).into();
+        if cap > 0
+            && let Some(cached) = self.module_cache.get(&key)
+        {
+            return Ok(cached.clone());
+        }
+        let module = Module::new(&self.engine, wasm).map_err(|e| KernelError::Runtime {
+            id: id.to_string(),
+            message: e.to_string(),
+        })?;
+        if cap > 0 {
+            while self.module_cache.len() >= cap {
+                match self.module_cache_order.pop_front() {
+                    Some(oldest) => {
+                        self.module_cache.remove(&oldest);
+                    }
+                    None => break,
+                }
+            }
+            self.module_cache.insert(key, module.clone());
+            self.module_cache_order.push_back(key);
+        }
+        Ok(module)
+    }
+
+    /// Number of compiled modules currently held in the module
+    /// cache, at most `Limits::module_cache_entries`.
+    #[must_use]
+    pub fn module_cache_len(&self) -> usize {
+        self.module_cache.len()
     }
 
     /// Install a plugin from its manifest and Wasm bytes (binary or WAT).
@@ -539,18 +740,7 @@ impl Kernel {
                 })?;
             (module, wasm.to_vec())
         } else {
-            use sha2::Digest;
-            let key: [u8; 32] = sha2::Sha256::digest(wasm).into();
-            let module = if let Some(cached) = self.module_cache.get(&key) {
-                cached.clone()
-            } else {
-                let module = Module::new(&self.engine, wasm).map_err(|e| KernelError::Runtime {
-                    id: manifest.id.clone(),
-                    message: e.to_string(),
-                })?;
-                self.module_cache.insert(key, module.clone());
-                module
-            };
+            let module = self.compile_cached(&manifest.id.clone(), wasm)?;
             (module, Vec::new())
         };
         self.plugins.insert(
@@ -592,6 +782,25 @@ impl Kernel {
     ) -> Result<String, KernelError> {
         let package = signing::verify_package(signed, trusted)?;
         self.install_package(package)
+    }
+
+    fn store_data(
+        &self,
+        id: &str,
+        limits: StoreLimits,
+        storage: Arc<Mutex<HashMap<i64, i64>>>,
+    ) -> StoreData {
+        StoreData {
+            limits,
+            net_url_bytes: self.limits.net_url_bytes,
+            net_response_bytes: self.limits.net_response_bytes,
+            storage,
+            notifications: Arc::clone(&self.notifications),
+            storage_entries: self.limits.storage_entries,
+            notifications_queued: self.limits.notifications_queued,
+            plugin_id: id.into(),
+            net_handler: self.net_handler.clone(),
+        }
     }
 
     /// Enable an installed plugin: dependencies must already be active,
@@ -659,23 +868,10 @@ impl Kernel {
             || Arc::new(Mutex::new(HashMap::new())),
             |plugin| Arc::clone(&plugin.storage),
         );
-        let mut store = Store::new(
-            &self.engine,
-            StoreData {
-                limits,
-                net_url_bytes: self.limits.net_url_bytes,
-                net_response_bytes: self.limits.net_response_bytes,
-                storage,
-                notifications: Arc::clone(&self.notifications),
-                plugin_id: id.into(),
-                net_handler: self.net_handler.clone(),
-            },
-        );
+        let mut store = Store::new(&self.engine, self.store_data(id, limits, storage));
         store.limiter(|data| &mut data.limits);
-        store.set_fuel(self.limits.fuel_per_call).map_err(|e| KernelError::Runtime {
-            id: id.into(),
-            message: format!("failed to set fuel: {e}"),
-        })?;
+        arm_cpu(&mut store, self.cpu_mode, self.limits.fuel_per_call)
+            .map_err(|e| fuel_error(id, &e))?;
         let mut linker = Linker::new(&self.engine);
         if let Err(e) = link_host_functions(&mut linker, &declared, &self.granted) {
             if let Some(plugin) = self.plugins.get_mut(id) {
@@ -899,10 +1095,9 @@ impl Kernel {
             }
         }
         // Compile first: nothing below may fail for a bad module.
-        let module = Module::new(&self.engine, wasm).map_err(|e| KernelError::Runtime {
-            id: id.clone(),
-            message: e.to_string(),
-        })?;
+        // Goes through the same bounded cache as install, so
+        // upgrading to already-seen bytes does not recompile.
+        let module = self.compile_cached(&id.clone(), wasm)?;
         if was_active {
             // Refuses while dependents are active, before any change.
             self.disable(&id)?;
@@ -1058,6 +1253,7 @@ impl Kernel {
     /// Unknown/inactive plugin, missing exports, or invalid JSON.
     pub fn call_ui(&mut self, id: &str) -> Result<UiNode, KernelError> {
         let fuel = self.limits.fuel_per_call;
+        let cpu_mode = self.cpu_mode;
         let plugin = self
             .plugins
             .get_mut(id)
@@ -1078,10 +1274,7 @@ impl Kernel {
             id: id.into(),
             message: e.to_string(),
         };
-        store.set_fuel(fuel).map_err(|e| KernelError::Runtime {
-            id: id.into(),
-            message: format!("failed to set fuel: {e}"),
-        })?;
+        arm_cpu(store, cpu_mode, fuel).map_err(|e| fuel_error(id, &e))?;
         let ptr = instance
             .get_typed_func::<(), i32>(&mut *store, "ui_ptr")
             .map_err(runtime)?
@@ -1153,6 +1346,8 @@ impl Kernel {
                     message,
                 });
         }
+        let cpu_mode = self.cpu_mode;
+        let fuel = self.limits.fuel_per_call;
         let plugin = self
             .plugins
             .get_mut(id)
@@ -1180,10 +1375,7 @@ impl Kernel {
         }
         let func = plugin.funcs[export].clone();
         let store = plugin.store.as_mut().ok_or_else(bad_state)?;
-        store.set_fuel(self.limits.fuel_per_call).map_err(|e| KernelError::Runtime {
-            id: id.into(),
-            message: format!("failed to set fuel: {e}"),
-        })?;
+        arm_cpu(store, cpu_mode, fuel).map_err(|e| fuel_error(id, &e))?;
         func.call(&mut *store, arg)
             .map_err(|e| KernelError::Runtime {
                 id: id.into(),
@@ -1215,6 +1407,8 @@ impl Kernel {
             }
             return Ok(out);
         }
+        let cpu_mode = self.cpu_mode;
+        let fuel = self.limits.fuel_per_call;
         let plugin = self
             .plugins
             .get_mut(id)
@@ -1242,10 +1436,7 @@ impl Kernel {
         }
         let func = plugin.funcs[export].clone();
         let store = plugin.store.as_mut().ok_or_else(bad_state)?;
-        store.set_fuel(self.limits.fuel_per_call).map_err(|e| KernelError::Runtime {
-            id: id.into(),
-            message: format!("failed to set fuel: {e}"),
-        })?;
+        arm_cpu(store, cpu_mode, fuel).map_err(|e| fuel_error(id, &e))?;
         let mut out = Vec::with_capacity(args.len());
         for arg in args {
             out.push(
